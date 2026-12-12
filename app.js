@@ -48,7 +48,7 @@ const BANNER_PRESETS={
 function defaultDB(){return{
   dataVersion:2,
   settings:{appName:"Taleem Classes",upiId:"",support:"",adminPinHash:"",banner:{...BANNER_DEFAULT},
-    banners:null,categories:null,daily:{},studentAccounts:{}},
+    banners:null,categories:null,daily:{},studentAccounts:{},blockedStudents:{}},
   courses:[],students:[],enrollments:[],coupons:[],announcements:[],
   progress:{},quizAttempts:[],bookmarks:[]
 };}
@@ -60,6 +60,7 @@ function loadDB(){
   if(!("categories" in DB.settings))DB.settings.categories=null;
   if(!DB.settings.daily||typeof DB.settings.daily!=="object")DB.settings.daily={};
   if(!DB.settings.studentAccounts||typeof DB.settings.studentAccounts!=="object")DB.settings.studentAccounts={};
+  if(!DB.settings.blockedStudents||typeof DB.settings.blockedStudents!=="object")DB.settings.blockedStudents={};
   // Migration v2 (Salman ki demand): purane version ke 29 seeded free course
   // (id f01..f29) existing installs se bhi hata do. Admin ke add kiye course,
   // students, settings, coupons, announcements sab surakshit rehte hain —
@@ -297,6 +298,13 @@ async function syncFromServer(){
       migrated=true;
     }
     s.studentAccounts=mergedAccounts;
+    // Block kiye gaye students ki list bhi server par rahe taaki har
+    // phone par wahi niyam lage. Server par na ho aur yahan ho to chadha do.
+    if(!serverKeys.has("blockedStudents")&&s.blockedStudents&&Object.keys(s.blockedStudents).length){
+      await sbWriteNow("POST","/rest/v1/tc_settings",
+        [{key:"blockedStudents",value:JSON.stringify(s.blockedStudents)}],UPSERT);
+      migrated=true;
+    }
     const serverMobiles=new Set(data.students.map(x=>x.mobile));
     for(const st of DB.students)if(!serverMobiles.has(st.mobile)){
       await sbWriteNow("POST","/rest/v1/tc_students",{mobile:st.mobile,name:st.name},UPSERT);migrated=true;
@@ -348,6 +356,7 @@ async function syncFromServer(){
       try{if(setMap.banners)DB.settings.banners=JSON.parse(setMap.banners);}catch(e){}
       try{if(setMap.categories)DB.settings.categories=JSON.parse(setMap.categories);}catch(e){}
       try{if(setMap.daily)DB.settings.daily=JSON.parse(setMap.daily);}catch(e){}
+      try{if(setMap.blockedStudents)DB.settings.blockedStudents=JSON.parse(setMap.blockedStudents)||{};}catch(e){}
     }
     DB.progress={};DB.quizAttempts=[];
     data.progress.forEach(p=>{
@@ -356,6 +365,13 @@ async function syncFromServer(){
         DB.quizAttempts.push({courseId:p.course_id,mobile:p.mobile,...q}));
     });
     sbLastOk=Date.now();
+    // Admin ne is student ko block kar diya ho to turant bahar karo
+    if(me&&me.mobile&&isBlocked(me.mobile)){
+      saveSession(null);me=null;
+      localStorage.removeItem("tc_me");localStorage.removeItem("tc_guest");
+      toast("🚫 Tumhara account admin ne band kar diya hai — madad ke liye coaching se sampark karo");
+      showScreen("login",false);
+    }
     saveDB();
     $("#brandName").textContent=DB.settings.appName||"Taleem Classes";
     $("#bellDot").classList.toggle("hidden",!DB.announcements.length);
@@ -402,7 +418,7 @@ let adminUnlocked=false;
 
 function toast(msg){const t=$("#toast");t.textContent=msg;t.classList.remove("hidden");clearTimeout(t._h);t._h=setTimeout(()=>t.classList.add("hidden"),2600);}
 function openModal(html){$("#modalCard").innerHTML=html;$("#modal").classList.remove("hidden");}
-function closeModal(){$("#modal").classList.add("hidden");}
+function closeModal(){$("#modal").classList.add("hidden");openStudentMobile=null;}
 $("#modal").addEventListener("click",e=>{if(e.target.id==="modal")closeModal();});
 
 // ---------- Navigation ----------
@@ -431,7 +447,10 @@ window.addEventListener("popstate",()=>goBack());
 
 // ---------- Helpers ----------
 const courseById=id=>DB.courses.find(c=>c.id===id);
-const myEnroll=cid=>me?DB.enrollments.find(e=>e.courseId===cid&&e.mobile===me.mobile):null;
+const myEnroll=cid=>me?DB.enrollments.find(e=>e.courseId===cid&&e.mobile===me.mobile&&e.status!=="removed"):null;
+// Admin kisi student ko block kar sakta hai — block student login/enroll/test nahi kar payega
+const isBlocked=mobile=>!!(mobile&&DB.settings.blockedStudents&&DB.settings.blockedStudents[mobile]);
+function blockedToast(){toast("🚫 Tumhara account admin ne band kar diya hai — madad ke liye coaching se sampark karo");}
 const isEnrolled=cid=>{const e=myEnroll(cid);return e&&e.status==="approved";};
 function finalPrice(c){return Math.max(0,Math.round((c.price||0)*(1-(c.discount||0)/100)));}
 function progressPct(cid){
@@ -479,15 +498,21 @@ function dailyAttempt(mobile,key){
   return DB.quizAttempts.filter(a=>a.mobile===mobile&&a.courseId==="daily:"+key)
     .sort((x,y)=>y.at-x.at)[0]||null;
 }
-function myStreak(){
-  if(!me)return 0;
+function streakOf(mobile){
+  if(!mobile)return 0;
   const days=new Set(DB.quizAttempts
-    .filter(a=>a.mobile===me.mobile&&String(a.courseId).startsWith("daily:"))
+    .filter(a=>a.mobile===mobile&&String(a.courseId).startsWith("daily:"))
     .map(a=>String(a.courseId).slice(6)));
   let streak=0;const d=new Date();
   if(!days.has(dateKey(d)))d.setDate(d.getDate()-1); // aaj na kiya ho to kal se ginno
   while(days.has(dateKey(d))){streak++;d.setDate(d.getDate()-1);}
   return streak;
+}
+function myStreak(){return me?streakOf(me.mobile):0;}
+function progressPctFor(mobile,cid){
+  const c=courseById(cid);if(!c||!mobile)return 0;
+  const done=(DB.progress[mobile+":"+cid]||[]).length;
+  return c.lessons.length?Math.round(done/c.lessons.length*100):0;
 }
 function setCat(name){catFilter=name;}
 function setTab(t){tabFilter=t;}
@@ -888,11 +913,17 @@ function completeProfileModal(cb){
     me.mobile=mobile;
     if(authSession){authSession.user.mobile=mobile;saveSession(authSession);}
     localStorage.setItem("tc_me",JSON.stringify(me));
-    linkStudentAccount();closeModal();toast("✅ Mobile number jud gaya!");
+    linkStudentAccount();closeModal();
+    if(isBlocked(mobile)){
+      saveSession(null);me=null;localStorage.removeItem("tc_me");
+      blockedToast();showScreen("login",false);return;
+    }
+    toast("✅ Mobile number jud gaya!");
     if(cb)cb();
   };
 }
 function ensureLogin(cb){
+  if(me&&me.mobile&&isBlocked(me.mobile)){blockedToast();return;}
   if(me&&me.mobile)return cb();
   if(me&&!me.mobile)return completeProfileModal(cb);
   afterLoginCb=cb;
@@ -901,6 +932,10 @@ function ensureLogin(cb){
 }
 function afterLogin(){
   const cb=afterLoginCb;afterLoginCb=null;
+  if(me&&me.mobile&&isBlocked(me.mobile)){
+    saveSession(null);me=null;localStorage.removeItem("tc_me");
+    blockedToast();showScreen("login",false);return;
+  }
   if(me&&!me.mobile)return completeProfileModal(()=>{showScreen("home",false);if(cb)cb();});
   showScreen("home",false);
   if(cb)cb();
@@ -1007,7 +1042,9 @@ async function authLogout(){
 }
 function enrollFree(cid){
   ensureLogin(()=>{
-    if(!myEnroll(cid)){const en={id:uid(),courseId:cid,name:me.name,mobile:me.mobile,amount:0,utr:"",status:"approved",at:Date.now()};DB.enrollments.push(en);pushEnrollment(en);}
+    const old=myEnroll(cid);
+    if(!old){const en={id:uid(),courseId:cid,name:me.name,mobile:me.mobile,amount:0,utr:"",status:"approved",at:Date.now()};DB.enrollments.push(en);pushEnrollment(en);}
+    else if(old.status!=="approved"){old.status="approved";old.amount=0;old.utr="";pushEnrollment(old);}
     saveDB();toast("🎉 Enroll ho gaya! Padhai shuru karo");renderDetail();
   });
 }
@@ -1047,9 +1084,16 @@ function applyCoupon(cid){
 function claimPayment(amount){
   const utr=$("#utrIn").value.trim();
   if(utr.length<6)return toast("Sahi UTR / Transaction ID likho");
-  const claim={id:uid(),courseId:curCourse.id,name:me.name,mobile:me.mobile,amount,utr,
-    coupon:appliedCoupon?appliedCoupon.code:"",status:"pending",at:Date.now()};
-  DB.enrollments.push(claim);pushEnrollment(claim);
+  let claim=myEnroll(curCourse.id);
+  if(claim&&claim.status!=="approved"){
+    claim.amount=amount;claim.utr=utr;claim.coupon=appliedCoupon?appliedCoupon.code:"";
+    claim.status="pending";claim.at=Date.now();
+  }else{
+    claim={id:uid(),courseId:curCourse.id,name:me.name,mobile:me.mobile,amount,utr,
+      coupon:appliedCoupon?appliedCoupon.code:"",status:"pending",at:Date.now()};
+    DB.enrollments.push(claim);
+  }
+  pushEnrollment(claim);
   appliedCoupon=null;saveDB();closeModal();
   toast("✅ Claim bhej diya! Admin approve karega");renderDetail();
 }
@@ -1072,10 +1116,86 @@ function ytEmbed(l){
 }
 function parseYt(url){
   url=(url||"").trim();
-  let m=url.match(/[?&]list=([\w-]+)/);if(m)return{playlist:m[1]};
-  m=url.match(/(?:youtu\.be\/|youtube\.com\/(?:watch\?v=|embed\/|shorts\/))([\w-]{6,})/);if(m)return{video:m[1]};
+  const list=(url.match(/[?&]list=([\w-]+)/)||[])[1]||"";
+  const vid=(url.match(/(?:youtu\.be\/|youtube\.com\/(?:watch\?v=|embed\/|shorts\/|live\/|v\/))([\w-]{6,})/)||[])[1]||"";
+  if(vid||list)return{video:vid||undefined,playlist:list||undefined};
+  if(/^(PL|UU|OL|RD|LL)[\w-]{10,}$/.test(url))return{playlist:url};
   if(/^[\w-]{6,}$/.test(url))return{video:url};
   return{};
+}
+// Single video ka asli title YouTube se lao (bina API key ke, oEmbed se)
+async function fetchYtTitle(videoId){
+  const watch="https://www.youtube.com/watch?v="+encodeURIComponent(videoId);
+  const urls=["https://www.youtube.com/oembed?url="+encodeURIComponent(watch)+"&format=json",
+    "https://noembed.com/embed?url="+encodeURIComponent(watch)];
+  for(const u of urls){
+    try{
+      const ctl=new AbortController();const t=setTimeout(()=>ctl.abort(),12000);
+      const r=await fetch(u,{signal:ctl.signal});clearTimeout(t);
+      if(!r.ok)continue;
+      const d=await r.json();
+      if(d&&d.title)return d.title;
+    }catch(e){}
+  }
+  return "";
+}
+// Playlist ke SAARE video bina API key ke lao.
+// Pehle Invidious ke public server try hote hain (200 video ek baar me,
+// page=2,3... se aage ke bhi), phir YouTube RSS (aakhri 15 video).
+const INVIDIOUS_HOSTS=["yt.chocolatemoo53.com","inv.nadeko.net","invidious.nerdvpn.de",
+  "invidious.jing.rocks","inv.tux.pizza","invidious.privacyredirect.com","yt.artemislena.eu"];
+async function fetchJsonTimeout(url,ms){
+  const ctl=new AbortController();const t=setTimeout(()=>ctl.abort(),ms||20000);
+  try{
+    const r=await fetch(url,{signal:ctl.signal});
+    if(!r.ok)throw new Error("HTTP "+r.status);
+    return await r.json();
+  }finally{clearTimeout(t);}
+}
+async function fetchPlaylistVideos(listId,onProgress){
+  const MAX=500;
+  for(const host of INVIDIOUS_HOSTS){
+    try{
+      let videos=[],title="",total=0;
+      for(let page=1;page<=5;page++){
+        const d=await fetchJsonTimeout("https://"+host+"/api/v1/playlists/"+
+          encodeURIComponent(listId)+(page>1?"?page="+page:""),25000);
+        if(!d||!Array.isArray(d.videos))throw new Error("bad data");
+        title=d.title||title;total=d.videoCount||total;
+        const before=videos.length;
+        d.videos.forEach(v=>{
+          if(v&&v.videoId&&!videos.some(x=>x.videoId===v.videoId))
+            videos.push({videoId:v.videoId,title:v.title||"Video"});
+        });
+        if(onProgress)onProgress(videos.length,total);
+        if(videos.length>=MAX||videos.length===before)break;
+        if(total&&videos.length>=total)break;
+        if(d.videos.length<200)break;
+      }
+      if(videos.length)return{title,videos:videos.slice(0,MAX),total:total||videos.length,source:"poori playlist"};
+    }catch(e){/* agla server try karo */}
+  }
+  // Fallback: YouTube RSS feed (CORS proxy ke through) — aakhri 15 video
+  try{
+    const feed="https://www.youtube.com/feeds/videos.xml?playlist_id="+encodeURIComponent(listId);
+    const ctl=new AbortController();const t=setTimeout(()=>ctl.abort(),25000);
+    const r=await fetch("https://api.allorigins.win/raw?url="+encodeURIComponent(feed),{signal:ctl.signal});
+    clearTimeout(t);
+    if(r.ok){
+      const xml=await r.text();
+      const titleM=xml.match(/<title>([^<]+)<\/title>/);
+      const videos=[];
+      const re=/<entry>[\s\S]*?<yt:videoId>([^<]+)<\/yt:videoId>[\s\S]*?<title>([^<]+)<\/title>/g;
+      let m;
+      while((m=re.exec(xml))){
+        const title=m[2].replace(/&amp;/g,"&").replace(/&lt;/g,"<").replace(/&gt;/g,">")
+          .replace(/&quot;/g,'"').replace(/&#39;/g,"'");
+        if(!videos.some(x=>x.videoId===m[1]))videos.push({videoId:m[1],title});
+      }
+      if(videos.length)return{title:titleM?titleM[1]:"Playlist",videos,total:videos.length,source:"aakhri 15 video (RSS)"};
+    }
+  }catch(e){}
+  return null;
 }
 function renderLearn(){
   const c=curCourse;if(!c)return showScreen("home",false);
@@ -1102,10 +1222,7 @@ function renderLearn(){
   <div class="progress"><span style="width:${progressPct(c.id)}%"></span></div>
   <div class="meta">${progressPct(c.id)}% course pura • ${done.length}/${c.lessons.length} lesson ho gaye</div>
   ${l&&l.notes?`<div class="row-card mt"><b>📝 Notes</b><p class="meta mt" style="white-space:pre-line;font-size:14px;color:var(--ink)">${esc(l.notes)}</p></div>`:""}
-  <div class="flex mt">
-    <button class="btn ${done.includes(curLesson)?'btn-ghost':'btn-mint'}" onclick="markDone()">${done.includes(curLesson)?"✓ Pura ho gaya":"✓ Lesson Pura Kiya"}</button>
-    ${c.quiz&&c.quiz.length?`<button class="btn btn-ghost" onclick="startQuiz('${c.id}')">📝 Test Do</button>`:""}
-  </div>
+  ${c.quiz&&c.quiz.length?`<button class="btn btn-ghost mt" onclick="startQuiz('${c.id}')">📝 Is Course ka Test Do</button>`:""}
   <div class="sec-head"><h3>📑 Saare Lessons</h3></div>
   ${c.lessons.map((x,i)=>{
     const open=isEnrolled(c.id)||x.demo;
@@ -1115,6 +1232,18 @@ function renderLearn(){
     <span><b>${esc(x.t)}</b><small>${i===curLesson?"Abhi chal raha hai":lessonKindLabel(x)}</small></span>
     ${x.demo&&!isEnrolled(c.id)?'<span class="demo-tag">🎬 DEMO</span>':open?"":'<span class="lock">🔒</span>'}</button>`;}).join("")}`;
   if(l&&(l.kind==="upload-video"||l.kind==="upload-pdf")&&!l.fileUrl)fillUpload(l);
+  // Progress apne aap gina jata hai — lesson khulte hi pura mark ho jata hai,
+  // alag se "Pura ho gaya" button dabane ki zaroorat nahi.
+  autoMarkDone(c);
+}
+function autoMarkDone(c){
+  if(!me||!me.mobile||!isEnrolled(c.id))return;
+  const k=me.mobile+":"+c.id;
+  DB.progress[k]=DB.progress[k]||[];
+  if(DB.progress[k].includes(curLesson))return;
+  DB.progress[k].push(curLesson);
+  saveDB();pushProgress(me.mobile,c.id);
+  if(progressPct(c.id)===100)setTimeout(()=>toast("🏆 Badhai ho! Poora course pura ho gaya!"),400);
 }
 function lessonKindLabel(l){
   return {"upload-video":"🎬 Upload ki hui Video","upload-pdf":"📄 PDF Notes","pdf-url":"📄 PDF Notes (link)","text":"Notes / Jankari"}[l.kind]||"Video";
@@ -1134,16 +1263,6 @@ async function fillUpload(l){
       <a class="btn btn-mint mt mb" href="${u}" download="${esc(l.fileName||"notes.pdf")}">⬇️ PDF Download Karo</a>`;
     }
   }catch(e){toast("⚠️ File khul nahi payi");}
-}
-function markDone(){
-  if(!me)return ensureLogin(()=>markDone());
-  const k=me.mobile+":"+curCourse.id;
-  DB.progress[k]=DB.progress[k]||[];
-  if(!DB.progress[k].includes(curLesson))DB.progress[k].push(curLesson);
-  saveDB();pushProgress(me.mobile,curCourse.id);
-  if(progressPct(curCourse.id)===100)toast("🏆 Badhai ho! Course pura ho gaya!");
-  else toast("✓ Lesson pura mark ho gaya");
-  renderLearn();
 }
 
 // ---------- QUIZ ----------
@@ -1438,7 +1557,7 @@ function renderProfile(){
   ${DB.settings.support?`<button class="menu-item" onclick="location.href='https://wa.me/91${esc(DB.settings.support.replace(/\D/g,'').slice(-10))}'"><span class="mi">💬</span>Madad (WhatsApp)<span class="arr">›</span></button>`:""}
   <button class="menu-item" onclick="adminGate()"><span class="mi">👨‍💼</span>Admin Panel<span class="arr">🔒 ›</span></button>
   ${me?`<button class="menu-item" onclick="authLogout()"><span class="mi">🚪</span>Logout<span class="arr">›</span></button>`:""}
-  <p class="meta" style="text-align:center;margin-top:18px">Taleem Classes v1.3</p>`;
+  <p class="meta" style="text-align:center;margin-top:18px">Taleem Classes v1.4</p>`;
 }
 function renderAnnounce(){
   $("#screen-announce").innerHTML=`<div class="sec-head" style="margin-top:2px"><h3>📢 Announcements</h3></div>`+
@@ -1527,11 +1646,22 @@ function renderAdmin(){
     <div class="flex mt"><button class="btn btn-mint btn-sm" onclick="decideEnroll('${e.id}',true)">✅ Approve</button>
     <button class="btn btn-danger btn-sm" onclick="decideEnroll('${e.id}',false)">❌ Reject</button></div></div>`;}).join("")
     :`<div class="empty"><span class="big">✅</span>Koi pending payment nahi hai.</div>`;
-  else if(adminTab==="students")body=DB.students.length?DB.students.map(s=>{
-    const en=DB.enrollments.filter(e=>e.mobile===s.mobile);
-    const acc=(DB.settings.studentAccounts||{})[s.mobile];
-    return `<div class="row-card"><b>👤 ${esc(s.name)}</b><div class="meta">📱 ${esc(s.mobile)}${acc&&acc.email?" • 📧 "+esc(acc.email):""} • ${en.filter(e=>e.status==="approved").length} course chalu • ${inr(en.filter(e=>e.status==="approved").reduce((a,e)=>a+(e.amount||0),0))} diya</div></div>`;}).join("")
-    :`<div class="empty"><span class="big">👥</span>Abhi koi student nahi hai.</div>`;
+  else if(adminTab==="students"){
+    const all=allStudents();
+    body=`
+    <div class="stat-grid">
+      <div class="stat"><b>${all.length}</b><span>👥 Kul Students</span></div>
+      <div class="stat mint"><b>${DB.enrollments.filter(e=>e.status==="approved").length}</b><span>🎒 Course Enrollments</span></div>
+      <div class="stat mint"><b>${pending.length}</b><span>⏳ Pending Payment</span></div>
+      <div class="stat"><b>${Object.keys(DB.settings.blockedStudents||{}).length}</b><span>🚫 Blocked</span></div>
+    </div>
+    <div class="searchbar" style="margin-top:14px"><input id="stuSearch" placeholder="🔍 Naam, mobile ya email se student dhundo" value="${esc(adminStudentQ)}"></div>
+    <div class="tabs scroll" style="margin-top:12px">
+      ${[["all","Sab"],["enrolled","🎒 Course Liye"],["pending","⏳ Pending Payment"],["blocked","🚫 Blocked"]].map(([k,l])=>
+        `<button class="${adminStudentFilter===k?'on':''}" onclick="adminStudentFilter='${k}';renderAdmin()">${l}</button>`).join("")}
+    </div>
+    <div id="studentList"></div>`;
+  }
   else if(adminTab==="more")body=`
     <button class="menu-item" onclick="bannersManager()"><span class="mi">🎨</span>Home Banners (${effectiveBanners().length}) — Customize Karo<span class="arr">›</span></button>
     <button class="menu-item" onclick="categoriesManager()"><span class="mi">🗂️</span>Categories Manage Karo<span class="arr">›</span></button>
@@ -1541,14 +1671,191 @@ function renderAdmin(){
     <button class="menu-item" onclick="adminUnlocked=false;toast('Admin panel band ho gaya 🔒');showScreen('profile')"><span class="mi">🔒</span>Admin Panel Band Karo<span class="arr">›</span></button>`;
   $("#screen-admin").innerHTML=`
   <div class="sec-head" style="margin-top:2px"><h3>👨‍💼 Admin Panel</h3><span class="pill ok">PIN se surakshit 🔒</span></div>
-  <div class="tabs scroll">${[["dash","📊 Dash"],["courses","📚 Course"],["tests","📝 Tests"],["daily","🔥 Daily"],["payments","💳 Payment"+(pending.length?" ("+pending.length+")":"")],["students","👥 Student"],["more","⚙️ Aur"]].map(([k,l])=>`<button class="${adminTab===k?'on':''}" onclick="adminTab='${k}';renderAdmin()">${l}</button>`).join("")}</div>
+  <div class="tabs scroll">${[["dash","📊 Dash"],["courses","📚 Course"],["tests","📝 Tests"],["daily","🔥 Daily"],["payments","💳 Payment"+(pending.length?" ("+pending.length+")":"")],["students","👥 Students ("+allStudents().length+")"],["more","⚙️ Aur"]].map(([k,l])=>`<button class="${adminTab===k?'on':''}" onclick="adminTab='${k}';renderAdmin()">${l}</button>`).join("")}</div>
   ${body}`;
+  if(adminTab==="students"){
+    renderStudentList();
+    const inp=$("#stuSearch");
+    if(inp)inp.addEventListener("input",e=>{adminStudentQ=e.target.value;renderStudentList();});
+  }
+}
+// ---------- STUDENTS MANAGEMENT (admin) ----------
+let adminStudentQ="", adminStudentFilter="all", openStudentMobile=null;
+function allStudents(){
+  const map={};
+  (DB.students||[]).forEach(s=>{if(s.mobile)map[s.mobile]={name:s.name||"Student",mobile:s.mobile,email:"",joined:s.joined||0};});
+  Object.entries(DB.settings.studentAccounts||{}).forEach(([mobile,acc])=>{
+    if(!map[mobile])map[mobile]={name:(acc&&acc.name)||"Student",mobile,email:"",joined:0};
+    if(acc&&acc.email)map[mobile].email=acc.email;
+    if(acc&&acc.name&&map[mobile].name==="Student")map[mobile].name=acc.name;
+  });
+  (DB.enrollments||[]).forEach(e=>{
+    if(!e.mobile)return;
+    if(!map[e.mobile])map[e.mobile]={name:e.name||"Student",mobile:e.mobile,email:"",joined:e.at||0};
+  });
+  return Object.values(map).sort((a,b)=>(b.joined||0)-(a.joined||0));
+}
+function studentEnrollments(mobile){
+  return DB.enrollments.filter(e=>e.mobile===mobile&&e.status!=="removed")
+    .sort((a,b)=>(b.at||0)-(a.at||0));
+}
+function filteredStudents(){
+  const q=adminStudentQ.trim().toLowerCase();
+  return allStudents().filter(s=>{
+    const en=studentEnrollments(s.mobile);
+    if(adminStudentFilter==="enrolled"&&!en.some(e=>e.status==="approved"))return false;
+    if(adminStudentFilter==="pending"&&!en.some(e=>e.status==="pending"))return false;
+    if(adminStudentFilter==="blocked"&&!isBlocked(s.mobile))return false;
+    if(q&&!(s.name+" "+s.mobile+" "+(s.email||"")).toLowerCase().includes(q))return false;
+    return true;
+  });
+}
+function renderStudentList(){
+  const box=$("#studentList");if(!box)return;
+  const list=filteredStudents();
+  if(!allStudents().length){
+    box.innerHTML=`<div class="empty"><span class="big">👥</span><b style="color:var(--ink)">Abhi koi student nahi hai</b><br>Student app me account banayega to yahan apne aap dikhega.</div>`;
+    return;
+  }
+  box.innerHTML=(list.length?list.map(s=>{
+    const en=studentEnrollments(s.mobile);
+    const approved=en.filter(e=>e.status==="approved").length;
+    const pend=en.filter(e=>e.status==="pending").length;
+    const paid=en.filter(e=>e.status==="approved").reduce((a,e)=>a+(e.amount||0),0);
+    return `<button class="stu-row" onclick="studentDetail('${s.mobile}')">
+      <span class="stu-ava">${esc((s.name||"S").trim().charAt(0).toUpperCase())}</span>
+      <span class="grow"><b>${esc(s.name)}${isBlocked(s.mobile)?' <span class="pill no">🚫 Blocked</span>':""}${pend?` <span class="pill wait">⏳ ${pend} pending</span>`:""}</b>
+      <small>📱 ${esc(s.mobile)}${s.email?" • 📧 "+esc(s.email):""}</small>
+      <small>🎒 ${approved} course • ⭐ ${pointsOf(s.mobile)} pts${paid?" • 💰 "+inr(paid):""}${s.joined?" • Juda: "+new Date(s.joined).toLocaleDateString("hi-IN"):""}</small></span>
+      <span class="arr">›</span></button>`;
+  }).join("")
+  :`<div class="empty"><span class="big">🔍</span>Is naam/number ka koi student nahi mila.</div>`);
+}
+function statusPill(st){
+  return st==="approved"?'<span class="pill ok">✅ Approved</span>'
+    :st==="pending"?'<span class="pill wait">⏳ Pending</span>'
+    :'<span class="pill no">❌ Reject</span>';
+}
+function studentDetail(mobile){
+  const s=allStudents().find(x=>x.mobile===mobile);
+  if(!s)return toast("Student nahi mila");
+  openStudentMobile=mobile;
+  const en=studentEnrollments(mobile);
+  const approved=en.filter(e=>e.status==="approved");
+  const attempts=DB.quizAttempts.filter(a=>a.mobile===mobile);
+  const mockAtt=attempts.filter(a=>a.mock!==undefined&&a.mock!==null);
+  const dailyAtt=attempts.filter(a=>String(a.courseId).startsWith("daily:"));
+  const quizAtt=attempts.filter(a=>a.mock===undefined||a.mock===null).filter(a=>!String(a.courseId).startsWith("daily:"));
+  const blocked=isBlocked(mobile);
+  openModal(`<h3>👤 ${esc(s.name)}${blocked?' <span class="pill no">🚫 Blocked</span>':""}</h3>
+  <div class="meta" style="font-size:14px">
+    📱 Mobile: <b>${esc(s.mobile)}</b><br>
+    ${s.email?`📧 Email: <b>${esc(s.email)}</b><br>`:""}
+    ${s.joined?`📅 App se juda: <b>${new Date(s.joined).toLocaleDateString("hi-IN",{day:"numeric",month:"long",year:"numeric"})}</b><br>`:""}
+    🎒 Course liye: <b>${approved.length}</b> • 💰 Kul diya: <b>${inr(approved.reduce((a,e)=>a+(e.amount||0),0))}</b>
+  </div>
+  <div class="detail-stats" style="margin-top:14px">
+    <div class="dstat"><b>⭐ ${pointsOf(mobile)}</b><span>Points</span></div>
+    <div class="dstat"><b>🏆 #${(leaderboardData().findIndex(x=>x.mobile===mobile)+1)||"-"}</b><span>Rank</span></div>
+    <div class="dstat"><b>🔥 ${streakOf(mobile)}</b><span>Din Streak</span></div>
+    <div class="dstat"><b>📝 ${attempts.length}</b><span>Test Diye</span></div>
+  </div>
+  <div class="flex mt">
+    <button class="btn btn-mint btn-sm" onclick="location.href='https://wa.me/91${esc(s.mobile)}'">💬 WhatsApp</button>
+    <button class="btn btn-ghost btn-sm" onclick="location.href='tel:+91${esc(s.mobile)}'">📞 Call Karo</button>
+    <button class="btn ${blocked?"btn-mint":"btn-danger"} btn-sm" onclick="toggleBlockStudent('${mobile}')">${blocked?"✅ Unblock Karo":"🚫 Block Karo"}</button>
+  </div>
+  <div class="sec-head"><h3>🎒 Enrolled Courses (${en.length})</h3></div>
+  ${en.length?en.map(e=>{
+    const c=courseById(e.courseId);
+    return `<div class="row-card"><b>${c?esc(c.emoji||"📚")+" "+esc(c.title):"Course (hat gaya)"}</b> ${statusPill(e.status)}
+    <div class="meta">💰 ${inr(e.amount)}${e.utr?" • UTR: <b>"+esc(e.utr)+"</b>":""}${e.coupon?" • 🎟️ "+esc(e.coupon):""}<br>
+    📅 ${e.at?new Date(e.at).toLocaleString("hi-IN"):""}${e.status==="approved"&&c&&!isTestSeries(c)?`<br>📈 Progress: <b>${progressPctFor(mobile,c.id)}%</b> (${(DB.progress[mobile+":"+c.id]||[]).length}/${c.lessons.length} lesson)`:""}</div>
+    <div class="flex mt">
+      ${e.status==="pending"?`<button class="btn btn-mint btn-sm" onclick="decideEnroll('${e.id}',true)">✅ Approve</button>
+      <button class="btn btn-danger btn-sm" onclick="decideEnroll('${e.id}',false)">❌ Reject</button>`:""}
+      ${e.status==="rejected"?`<button class="btn btn-mint btn-sm" onclick="decideEnroll('${e.id}',true)">✅ Approve Kar Do</button>`:""}
+      <button class="btn btn-danger btn-sm" onclick="removeEnrollment('${e.id}','${mobile}')">🗑️ Enrollment Hatao</button>
+    </div></div>`;
+  }).join(""):'<p class="meta">Abhi koi course nahi liya hai.</p>'}
+  <button class="btn btn-primary mt" onclick="manualEnrollForm('${mobile}')">➕ Haath se Course me Enroll Karo</button>
+  <div class="sec-head"><h3>📝 Test aur Practice</h3></div>
+  <div class="row-card"><div class="meta" style="font-size:14px">
+    📝 Mock test diye: <b>${mockAtt.length}</b>${mockAtt.length?" • Best score: <b>"+Math.max(...mockAtt.map(a=>a.score))+"</b>":""}<br>
+    📚 Course quiz diye: <b>${quizAtt.length}</b><br>
+    🔥 Daily practice: <b>${dailyAtt.length} din</b> • Streak: <b>${streakOf(mobile)} din</b>
+  </div></div>
+  <div class="sec-head"><h3>💳 Payment History</h3></div>
+  ${en.length?en.map(e=>{
+    const c=courseById(e.courseId);
+    return `<div class="mini-row"><span class="grow"><b>${inr(e.amount)}</b> — ${c?esc(c.title):"Course"}
+    <small>${e.at?new Date(e.at).toLocaleString("hi-IN"):""}${e.utr?" • UTR: "+esc(e.utr):" • Bina payment (manual/muft)"}</small></span>
+    ${statusPill(e.status)}</div>`;
+  }).join(""):'<p class="meta">Koi payment nahi hai.</p>'}
+  <button class="btn btn-ghost mt" onclick="closeModal();renderAdmin()">↩️ Students List par Wapas</button>`);
+}
+function manualEnrollForm(mobile){
+  const s=allStudents().find(x=>x.mobile===mobile);
+  const approvedIds=new Set(studentEnrollments(mobile).filter(e=>e.status==="approved").map(e=>e.courseId));
+  const options=DB.courses.filter(c=>!approvedIds.has(c.id));
+  if(!options.length)return toast("Saare course pehle se diye hue hain is student ko");
+  openModal(`<h3>➕ Haath se Enroll Karo</h3>
+  <p class="meta"><b>${esc(s?s.name:"")}</b> (📱 ${esc(mobile)}) ko bina online payment ke course de do — jaise cash liya ho ya muft dena ho. Course turant khul jayega.</p>
+  <label>Course Chuno</label>
+  <select id="meCourse">${options.map(c=>`<option value="${c.id}">${esc(c.emoji||"📚")} ${esc(c.title)} — ${c.free?"Muft":inr(finalPrice(c))}</option>`).join("")}</select>
+  <label>Rakam Jo Li Hai (₹) — cash liya ho to likho, muft diya ho to 0</label>
+  <input id="meAmount" type="number" min="0" value="0">
+  <button class="btn btn-primary mt" onclick="manualEnroll('${mobile}')">✅ Enroll Kar Do</button>
+  <button class="btn btn-ghost mt" onclick="studentDetail('${mobile}')">↩️ Wapas</button>`);
+}
+function manualEnroll(mobile){
+  const cid=$("#meCourse").value, amount=Math.max(0,+$("#meAmount").value||0);
+  const c=courseById(cid);if(!c)return toast("Course chuno");
+  const s=allStudents().find(x=>x.mobile===mobile);
+  let en=DB.enrollments.find(e=>e.courseId===cid&&e.mobile===mobile&&e.status!=="removed");
+  if(en){en.status="approved";en.amount=amount;en.utr=amount?"Cash (Admin)":"Manual (Admin)";en.at=Date.now();}
+  else{
+    en={id:uid(),courseId:cid,name:s?s.name:"Student",mobile,amount,
+      utr:amount?"Cash (Admin)":"Manual (Admin)",coupon:"",status:"approved",at:Date.now()};
+    DB.enrollments.push(en);
+  }
+  if(!DB.students.find(x=>x.mobile===mobile)){
+    const st={name:s?s.name:"Student",mobile,joined:Date.now()};
+    DB.students.push(st);pushStudent(st);
+  }
+  saveDB();pushEnrollment(en);
+  toast("🎉 Enroll ho gaya — student ka course khul gaya");
+  studentDetail(mobile);
+}
+function removeEnrollment(id,mobile){
+  const e=DB.enrollments.find(x=>x.id===id);if(!e)return;
+  const c=courseById(e.courseId);
+  if(!confirm(`"${c?c.title:"Course"}" ka enrollment hata dein? Student ka ye course band ho jayega.`))return;
+  e.status="removed";saveDB();pushEnrollment(e);
+  toast("🗑️ Enrollment hat gaya — course band ho gaya");
+  studentDetail(mobile);
+}
+function toggleBlockStudent(mobile){
+  const s=allStudents().find(x=>x.mobile===mobile);
+  DB.settings.blockedStudents=DB.settings.blockedStudents||{};
+  if(DB.settings.blockedStudents[mobile]){
+    delete DB.settings.blockedStudents[mobile];
+    toast("✅ "+(s?s.name:"Student")+" unblock ho gaya — ab login kar sakega");
+  }else{
+    if(!confirm((s?s.name:"Student")+" ko block kar dein? Wo login, enroll aur test nahi kar payega."))return;
+    DB.settings.blockedStudents[mobile]=true;
+    toast("🚫 "+(s?s.name:"Student")+" block ho gaya");
+  }
+  saveDB();
+  pushSettingKey("blockedStudents",JSON.stringify(DB.settings.blockedStudents));
+  studentDetail(mobile);
 }
 function decideEnroll(id,ok){
   const e=DB.enrollments.find(x=>x.id===id);if(!e)return;
   e.status=ok?"approved":"rejected";saveDB();pushEnrollment(e);
   toast(ok?"✅ Approve ho gaya — student ka course khul gaya":"❌ Reject kar diya");
-  renderAdmin();
+  if(openStudentMobile)studentDetail(openStudentMobile);
+  else renderAdmin();
 }
 function delCourse(id){
   if(!confirm("Ye course delete kar dein? Student ke My Courses se bhi hat jayega."))return;
@@ -1671,56 +1978,152 @@ async function saveCourse(id){
   toast(saved.type==="test"?"💾 Test series save ho gayi — ab mock test jodo":"💾 Course save ho gaya — sab students ko dikhega");
   renderAdmin();
 }
+let lessonDraft=null;
 function lessonForm(cid){
   const c=courseById(cid);
   const chapters=[...new Set((c.lessons||[]).map(l=>(l.chapter||"").trim()).filter(Boolean))];
+  lessonDraft={playlistVideos:null,playlistTitle:"",singleVideoId:""};
   openModal(`<h3>➕ Lesson Add Karo</h3>
-  <label>Lesson ka Naam</label><input id="lfTitle" placeholder="Jaise: Parichay — Pehla Lesson">
-  <label>📂 Chapter ka Naam (syllabus me group hoga)</label>
-  <input id="lfChapter" list="lfChapters" placeholder="Jaise: Chapter 1 — Buniyadi Baatein">
-  <datalist id="lfChapters">${chapters.map(ch=>`<option value="${esc(ch)}">`).join("")}</datalist>
-  <label class="check-row" style="margin-top:12px"><input type="checkbox" id="lfDemo"> 🎬 Ye DEMO lesson hai (bina enroll kiye chalega)</label>
-  <label>Lesson ka Type</label>
+  <label>Lesson ka Type Chuno</label>
   <select id="lfType">
-    <option value="youtube">▶️ YouTube Video / Playlist Link</option>
+    <option value="yt-single">▶️ YouTube Single Video Link</option>
+    <option value="yt-playlist">📃 YouTube Playlist — Saare Video Ek Saath</option>
     <option value="upload-video">🎬 Phone se Video Upload Karo</option>
     <option value="upload-pdf">📄 Phone se PDF Upload Karo</option>
     <option value="pdf-url">🔗 PDF ka Link (URL) Dalo</option>
     <option value="text">📝 Sirf Notes (likha hua)</option>
   </select>
-  <div id="lfYoutube"><label>YouTube Video / Playlist Link (app ke andar chalega)</label>
-  <input id="lfUrl" placeholder="https://youtube.com/watch?v=... ya playlist link"></div>
-  <div id="lfVideoFile" class="hidden"><label>Video File Chuno (phone se)</label>
+
+  <div id="lfYtSingle">
+    <label>▶️ Single YouTube Video ka Link</label>
+    <input id="lfSingleUrl" placeholder="https://youtube.com/watch?v=... ya https://youtu.be/...">
+    <p class="meta">ℹ️ Link dalte hi video ka naam apne aap aa jayega. Video app ke andar chalega.</p>
+    <div id="lfSinglePreview"></div>
+  </div>
+
+  <div id="lfYtPlaylist" class="hidden">
+    <label>📃 YouTube Playlist ka Link</label>
+    <input id="lfPlaylistUrl" placeholder="https://youtube.com/playlist?list=PL...">
+    <p class="meta">ℹ️ Playlist ke <b>saare video</b> ek-ek karke lesson ki list ban jayenge — har video ka apna naam ke saath.</p>
+    <button type="button" class="btn btn-mint mt" id="lfFetchPlaylist">🔍 Playlist ke Video Lao</button>
+    <div id="lfPlaylistPreview"></div>
+  </div>
+
+  <div id="lfVideoFile" class="hidden"><label>🎬 Video File Chuno (phone se)</label>
   <input type="file" id="lfVFile" accept="video/*">
   <p class="meta">ℹ️ Video server par upload hogi aur SAB students ke phone par app ke andar chalegi. Ek file zyada se zyada 50 MB.</p></div>
-  <div id="lfPdfFile" class="hidden"><label>PDF File Chuno (phone se)</label>
+  <div id="lfPdfFile" class="hidden"><label>📄 PDF File Chuno (phone se)</label>
   <input type="file" id="lfPFile" accept="application/pdf,.pdf">
   <p class="meta">ℹ️ PDF server par upload hogi — sab students app ke andar padh aur download kar sakenge. Ek file zyada se zyada 50 MB.</p></div>
-  <div id="lfPdfUrl" class="hidden"><label>PDF ka Link (URL)</label>
+  <div id="lfPdfUrl" class="hidden"><label>🔗 PDF ka Link (URL)</label>
   <input id="lfPUrl" placeholder="https://.../notes.pdf"></div>
+
+  <label>Lesson ka Naam</label><input id="lfTitle" placeholder="Jaise: Parichay — Pehla Lesson">
+  <label>📂 Chapter ka Naam (syllabus me group hoga)</label>
+  <input id="lfChapter" list="lfChapters" placeholder="Jaise: Chapter 1 — Buniyadi Baatein">
+  <datalist id="lfChapters">${chapters.map(ch=>`<option value="${esc(ch)}">`).join("")}</datalist>
+  <label class="check-row" style="margin-top:12px"><input type="checkbox" id="lfDemo"> 🎬 Ye DEMO lesson hai (bina enroll kiye chalega)</label>
   <label>Notes (chaaho to)</label><textarea id="lfNotes" rows="3" placeholder="Is lesson ke main points..."></textarea>
   <button class="btn btn-primary mt" id="lfSave">💾 Lesson Save Karo</button>`);
+
   const show=()=>{
     const t=$("#lfType").value;
-    $("#lfYoutube").classList.toggle("hidden",t!=="youtube");
+    $("#lfYtSingle").classList.toggle("hidden",t!=="yt-single");
+    $("#lfYtPlaylist").classList.toggle("hidden",t!=="yt-playlist");
     $("#lfVideoFile").classList.toggle("hidden",t!=="upload-video");
     $("#lfPdfFile").classList.toggle("hidden",t!=="upload-pdf");
     $("#lfPdfUrl").classList.toggle("hidden",t!=="pdf-url");
+    $("#lfSave").textContent=t==="yt-playlist"?"💾 Saare Video Lesson Bana Kar Save Karo":"💾 Lesson Save Karo";
   };
   $("#lfType").addEventListener("change",show);show();
+
+  // Single video: link dalte hi title + thumbnail preview
+  let singleTimer=null;
+  $("#lfSingleUrl").addEventListener("input",e=>{
+    clearTimeout(singleTimer);
+    const yt=parseYt(e.target.value);
+    lessonDraft.singleVideoId=yt.video||"";
+    const box=$("#lfSinglePreview");
+    if(!yt.video){
+      box.innerHTML=e.target.value.trim()&&yt.playlist
+        ?`<p class="meta" style="color:var(--red)">⚠️ Ye playlist ka link hai — upar type me "📃 YouTube Playlist" chuno, ya single video ka link dalo.</p>`:"";
+      return;
+    }
+    box.innerHTML=`<div class="yt-preview"><img src="https://i.ytimg.com/vi/${yt.video}/hqdefault.jpg" alt="">
+      <span>⏳ Video ka naam la raha hai...</span></div>`;
+    singleTimer=setTimeout(async()=>{
+      const title=await fetchYtTitle(yt.video);
+      if(lessonDraft.singleVideoId!==yt.video)return;
+      if(title&&!$("#lfTitle").value.trim())$("#lfTitle").value=title;
+      box.innerHTML=`<div class="yt-preview"><img src="https://i.ytimg.com/vi/${yt.video}/hqdefault.jpg" alt="">
+        <span>✅ <b>${esc(title||"Video mil gaya")}</b><br><small class="meta">Naam upar bhar diya hai — chaaho to badal sakte ho.</small></span></div>`;
+    },500);
+  });
+
+  // Playlist: saare video lao aur list dikhao
+  $("#lfFetchPlaylist").onclick=async()=>{
+    const yt=parseYt($("#lfPlaylistUrl").value);
+    if(!yt.playlist)return toast("Sahi playlist link dalo (link me list= hona chahiye)");
+    const btn=$("#lfFetchPlaylist"),box=$("#lfPlaylistPreview");
+    btn.disabled=true;btn.textContent="⏳ Playlist ke video la raha hai...";
+    box.innerHTML=`<p class="meta">⏳ YouTube se video ki list aa rahi hai, thoda intezaar karo...</p>`;
+    const res=await fetchPlaylistVideos(yt.playlist,(got,total)=>{
+      btn.textContent=`⏳ ${got}${total?"/"+total:""} video mil gaye...`;
+    });
+    btn.disabled=false;btn.textContent="🔍 Playlist ke Video Lao";
+    if(!res||!res.videos.length){
+      lessonDraft.playlistVideos=null;
+      box.innerHTML=`<div class="info-box">⚠️ Playlist ke video nahi mil paye. Check karo: playlist <b>Public</b> hai ya nahi, link sahi hai ya nahi, aur internet chal raha hai. Phir dobara try karo.</div>`;
+      return;
+    }
+    lessonDraft.playlistVideos=res.videos;
+    lessonDraft.playlistTitle=res.title||"";
+    lessonDraft.playlistId=yt.playlist;
+    if(res.title&&!$("#lfChapter").value.trim())$("#lfChapter").value=res.title;
+    const existing=new Set((c.lessons||[]).map(l=>l.video).filter(Boolean));
+    const naye=res.videos.filter(v=>!existing.has(v.videoId)).length;
+    box.innerHTML=`<div class="info-box">✅ <b>${esc(res.title||"Playlist")}</b><br>
+      Kul <b>${res.videos.length} video</b> mile (${esc(res.source)})${naye<res.videos.length?` — inme se <b>${naye} naye</b> hain, ${res.videos.length-naye} pehle se course me hain (wo dobara nahi judenge)`:""}.
+      <br>Neeche "Save" dabate hi saare video lesson ban jayenge.</div>
+      <div class="pl-list">${res.videos.slice(0,50).map((v,i)=>
+        `<div class="pl-row"><span class="pl-num">${i+1}</span><img src="https://i.ytimg.com/vi/${v.videoId}/default.jpg" alt=""><span>${esc(v.title)}${existing.has(v.videoId)?' <small class="meta">(pehle se hai)</small>':""}</span></div>`).join("")}
+      ${res.videos.length>50?`<p class="meta" style="padding:8px">... aur ${res.videos.length-50} video aur hain — sab judenge.</p>`:""}</div>`;
+  };
   $("#lfSave").onclick=()=>saveLesson(cid);
 }
 async function saveLesson(cid){
-  const t=$("#lfTitle").value.trim();if(t.length<2)return toast("Lesson ka naam likho");
   const type=$("#lfType").value, notes=$("#lfNotes").value.trim();
+  const chapter=$("#lfChapter").value.trim(), demo=$("#lfDemo").checked;
   const c=courseById(cid);
-  let lesson={t,notes,chapter:$("#lfChapter").value.trim(),demo:$("#lfDemo").checked};
   try{
-    if(type==="youtube"){
-      const yt=parseYt($("#lfUrl").value);
-      if(!yt.video&&!yt.playlist)return toast("Sahi YouTube link dalo");
-      lesson={...lesson,kind:"video",...yt};
+    if(type==="yt-playlist"){
+      if(!lessonDraft||!lessonDraft.playlistVideos||!lessonDraft.playlistVideos.length)
+        return toast("Pehle \"🔍 Playlist ke Video Lao\" dabao");
+      const existing=new Set((c.lessons||[]).map(l=>l.video).filter(Boolean));
+      let added=0;
+      lessonDraft.playlistVideos.forEach(v=>{
+        if(existing.has(v.videoId))return;
+        c.lessons.push({t:v.title,notes:"",chapter:chapter||lessonDraft.playlistTitle||"",
+          demo,kind:"video",video:v.videoId});
+        added++;
+      });
+      if(!added)return toast("Saare video pehle se course me hain — kuch naya nahi juda");
+      if(c.type==="info")c.type="video";
+      saveDB();pushCourse(c);closeModal();
+      toast(`🎉 ${added} video lesson ban gaye — sab students ko dikhenge!`);
+      renderAdmin();return;
+    }
+    const t=$("#lfTitle").value.trim();
+    if(type==="yt-single"){
+      const yt=parseYt($("#lfSingleUrl").value);
+      if(!yt.video)return toast(yt.playlist
+        ?"Ye playlist ka link hai — type me \"📃 YouTube Playlist\" chuno"
+        :"Sahi single video link dalo");
+      let title=t;
+      if(!title){title=await fetchYtTitle(yt.video)||"YouTube Video";}
+      c.lessons.push({t:title,notes,chapter,demo,kind:"video",video:yt.video});
     }else if(type==="upload-video"||type==="upload-pdf"){
+      if(t.length<2)return toast("Lesson ka naam likho");
       const f=(type==="upload-video"?$("#lfVFile"):$("#lfPFile")).files[0];
       if(!f)return toast("Pehle file chuno");
       if(f.size>SB_MAX_FILE)return toast("⚠️ File 50 MB se badi hai ("+Math.round(f.size/1048576)+" MB) — free server par ek file zyada se zyada 50 MB ja sakti hai. Video ko chhota/compress karke upload karo, ya YouTube link use karo");
@@ -1728,18 +2131,21 @@ async function saveLesson(cid){
       try{
         const fileUrl=await uploadToStorage(f,type==="upload-video"?"videos":"pdfs",
           pct=>{btn.textContent="⏳ Server par upload ho raha hai... "+pct+"%";});
-        lesson={...lesson,kind:type,fileUrl,fileName:f.name,fileSize:f.size};
+        c.lessons.push({t,notes,chapter,demo,kind:type,fileUrl,fileName:f.name,fileSize:f.size});
       }catch(err){
         btn.disabled=false;btn.textContent="💾 Lesson Save Karo";
         return toast("⚠️ "+err.message);
       }
     }else if(type==="pdf-url"){
+      if(t.length<2)return toast("Lesson ka naam likho");
       const u=$("#lfPUrl").value.trim();
       if(!/^https?:\/\//.test(u))return toast("Sahi PDF link dalo (https:// se shuru ho)");
-      lesson={...lesson,kind:"pdf-url",pdfUrl:u};
-    }else lesson={...lesson,kind:"text"};
-  }catch(e){return toast("⚠️ File save nahi ho payi — phone me jagah check karo");}
-  c.lessons.push(lesson);
+      c.lessons.push({t,notes,chapter,demo,kind:"pdf-url",pdfUrl:u});
+    }else{
+      if(t.length<2)return toast("Lesson ka naam likho");
+      c.lessons.push({t,notes,chapter,demo,kind:"text"});
+    }
+  }catch(e){return toast("⚠️ Lesson save nahi ho paya — dobara try karo");}
   if(c.type==="info")c.type="video";
   saveDB();pushCourse(c);closeModal();toast("💾 Lesson add ho gaya — sab students ko dikhega");renderAdmin();
 }
@@ -1750,10 +2156,18 @@ function lessonsManager(cid){
   <p class="meta">Demo lesson bina enroll kiye chalta hai — student ko course ka swad milta hai.</p>
   ${c.lessons.length?c.lessons.map((l,i)=>`<div class="mini-row">
     <span class="grow"><b>${i+1}. ${esc(l.t)}</b><small>${l.chapter?"📂 "+esc(l.chapter)+" • ":""}${lessonKindLabel(l)}${l.demo?" • 🎬 DEMO":""}</small></span>
+    ${i>0?`<button class="btn btn-ghost btn-sm" onclick="moveLesson('${cid}',${i},-1)" title="Upar karo">⬆️</button>`:""}
+    ${i<c.lessons.length-1?`<button class="btn btn-ghost btn-sm" onclick="moveLesson('${cid}',${i},1)" title="Neeche karo">⬇️</button>`:""}
     <button class="btn btn-ghost btn-sm" onclick="toggleLessonDemo('${cid}',${i})">${l.demo?"Demo Hatao":"🎬 Demo"}</button>
     <button class="btn btn-danger btn-sm" onclick="delLesson('${cid}',${i})">🗑️</button></div>`).join("")
   :'<p class="meta">Abhi koi lesson nahi hai.</p>'}
   <button class="btn btn-mint mt" onclick="lessonForm('${cid}')">➕ Naya Lesson</button>`);
+}
+function moveLesson(cid,i,dir){
+  const c=courseById(cid),j=i+dir;
+  if(j<0||j>=c.lessons.length)return;
+  [c.lessons[i],c.lessons[j]]=[c.lessons[j],c.lessons[i]];
+  saveDB();pushCourse(c);lessonsManager(cid);
 }
 function toggleLessonDemo(cid,i){
   const c=courseById(cid);c.lessons[i].demo=!c.lessons[i].demo;
@@ -1915,6 +2329,8 @@ function quizForm(cid){
   const c=courseById(cid);c.quiz=c.quiz||[];
   openModal(`<h3>📝 Quiz — ${esc(c.title)}</h3>
   <p class="meta">Abhi ${c.quiz.length} sawal hain. Naya sawal jodo:</p>
+  ${c.quiz.map((q,i)=>`<div class="mini-row"><span class="grow"><b>${i+1}. ${esc(q.q)}</b><small>Sahi: ${"ABCD"[q.answer]}. ${esc(q.options[q.answer])}</small></span>
+    <button class="btn btn-danger btn-sm" onclick="delQuizQ('${cid}',${i})">🗑️</button></div>`).join("")}
   <label>Sawal</label><input id="qfQ" placeholder="Sawal likho">
   ${[0,1,2,3].map(i=>`<label>Option ${"ABCD"[i]}</label><input id="qfO${i}" placeholder="Option ${"ABCD"[i]}">`).join("")}
   <label>Sahi Jawab</label><select id="qfA">${[0,1,2,3].map(i=>`<option value="${i}">Option ${"ABCD"[i]}</option>`).join("")}</select>
@@ -1928,6 +2344,12 @@ function saveQuiz(cid){
   const c=courseById(cid);c.quiz=c.quiz||[];
   c.quiz.push({q,options:opts,answer:+$("#qfA").value,exp:$("#qfExp").value.trim()});
   saveDB();pushCourse(c);toast("💾 Sawal add ho gaya ("+c.quiz.length+" sawal)");quizForm(cid);
+}
+function delQuizQ(cid,i){
+  const c=courseById(cid);
+  if(!confirm("Ye sawal delete kar dein?"))return;
+  c.quiz.splice(i,1);saveDB();pushCourse(c);
+  toast("🗑️ Sawal delete ho gaya");quizForm(cid);
 }
 function delCoupon(code){
   DB.coupons=DB.coupons.filter(x=>x.code!==code);saveDB();
@@ -1950,9 +2372,18 @@ function saveCoupon(){
 }
 function announceForm(){
   openModal(`<h3>📢 Announcement Bhejo</h3>
+  ${DB.announcements.length?`<p class="meta">Abhi ke announcements:</p>
+  ${DB.announcements.map(a=>`<div class="mini-row"><span class="grow"><b>${esc(a.title)}</b><small>${esc(a.body)}</small></span>
+    <button class="btn btn-danger btn-sm" onclick="delAnnounce('${a.id}')">🗑️</button></div>`).join("")}`:""}
   <label>Title</label><input id="anTitle" placeholder="Jaise: Naya course aa gaya!">
   <label>Message</label><textarea id="anBody" rows="3" placeholder="Students ke liye sandesh..."></textarea>
   <button class="btn btn-primary mt" onclick="saveAnnounce()">📢 Bhejo</button>`);
+}
+function delAnnounce(id){
+  if(!confirm("Ye announcement hata dein?"))return;
+  DB.announcements=DB.announcements.filter(a=>a.id!==id);saveDB();
+  sbWrite("DELETE","/rest/v1/tc_announcements?id=eq."+encodeURIComponent(id));
+  toast("🗑️ Announcement hat gaya");announceForm();
 }
 function saveAnnounce(){
   const t=$("#anTitle").value.trim(),b=$("#anBody").value.trim();
@@ -1984,18 +2415,45 @@ function bannerForm(idx){
     <input type="color" id="bnColor" value="${esc(bannerDraft.color||"#1e2a78")}" style="flex:0 0 64px;height:46px;padding:4px">
     <span class="meta" id="bnColorNote">${bannerDraft.color?"Apna rang chuna hua hai":"Rang chunte hi upar wala tayyar rang hat jayega"}</span>
   </div>
-  <label>Banner Photo ka Link (chaaho to — photo banner ke peeche lagegi)</label>
-  <input id="bnImg" value="${esc(bannerDraft.image)}" placeholder="https://... photo ka link (khaali chhodo to sirf rang rahega)">
+  <label>📷 Banner Photo Phone se Upload Karo (chaaho to)</label>
+  <input type="file" id="bnFile" accept="image/*">
+  <p class="meta" id="bnFileNote">Photo banner ke peeche lagegi — gallery se chuno ya camera se lo.</p>
+  <label>Ya Banner Photo ka Link (URL) Dalo</label>
+  <input id="bnImg" value="${esc(bannerDraft.image&&!bannerDraft.image.startsWith("data:")?bannerDraft.image:"")}" placeholder="https://... photo ka link (khaali chhodo to sirf rang rahega)">
+  ${bannerDraft.image?`<button type="button" class="btn btn-ghost btn-sm mt" id="bnClearImg">🗑️ Photo Hatao (sirf rang rakho)</button>`:""}
   <button class="btn btn-primary mt" onclick="saveBanner()">💾 Banner Save Karo</button>
   <button class="btn btn-ghost mt" onclick="bannersManager()">↩️ Banners List par Wapas</button>`);
   const upd=()=>{
     bannerDraft.title=$("#bnTitle").value;
     bannerDraft.subtitle=$("#bnSub").value;
     bannerDraft.button=$("#bnBtn").value;
-    bannerDraft.image=$("#bnImg").value.trim();
     $("#bannerPreview").innerHTML=bannerHtml(bannerDraft);
   };
-  ["bnTitle","bnSub","bnBtn","bnImg"].forEach(id=>$("#"+id).addEventListener("input",upd));
+  ["bnTitle","bnSub","bnBtn"].forEach(id=>$("#"+id).addEventListener("input",upd));
+  $("#bnImg").addEventListener("input",e=>{bannerDraft.image=e.target.value.trim();upd();});
+  const bnClear=$("#bnClearImg");
+  if(bnClear)bnClear.onclick=()=>{bannerDraft.image="";$("#bnImg").value="";$("#bnFile").value="";upd();toast("🗑️ Banner photo hat gayi");};
+  $("#bnFile").addEventListener("change",e=>{
+    const f=e.target.files&&e.target.files[0];if(!f)return;
+    const note=$("#bnFileNote");note.textContent="⏳ Photo taiyaar ho rahi hai...";
+    compressImage(f,async dataUrl=>{
+      if(!dataUrl){note.textContent="⚠️ Photo padh nahi paya — doosri photo try karo";return;}
+      bannerDraft.image=dataUrl;$("#bnImg").value="";upd();
+      if(SB_ON){
+        note.textContent="⏳ Photo server par ja rahi hai...";
+        try{
+          const blob=dataUrlToBlob(dataUrl);
+          bannerDraft.image=await uploadToStorage(
+            new File([blob],"banner.jpg",{type:blob.type||"image/jpeg"}),"banners",
+            pct=>{note.textContent="⏳ Photo upload ho rahi hai... "+pct+"%";});
+          note.textContent="✅ Photo lag gayi — Save dabate hi sab students ko dikhegi.";
+        }catch(err){
+          note.textContent="✅ Photo lag gayi (server upload nahi hua, photo banner ke saath hi save hogi).";
+        }
+      }else note.textContent="✅ Photo lag gayi.";
+      upd();
+    });
+  });
   $$("#bnSwatches .swatch").forEach(s=>s.onclick=()=>{
     bannerDraft.preset=s.dataset.preset;bannerDraft.color="";
     $$("#bnSwatches .swatch").forEach(x=>x.classList.toggle("on",x===s));
