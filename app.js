@@ -43,7 +43,28 @@ function loadDB(){
   }
   saveDB();
 }
-function saveDB(){try{localStorage.setItem(DB_KEY,JSON.stringify(DB));}catch(e){}}
+function saveDB(){try{localStorage.setItem(DB_KEY,JSON.stringify(DB));}catch(e){toast("⚠️ Phone ki storage bhar gayi hai — kuch badi photo/file hatao");}}
+
+// ---------- File storage (IndexedDB — badi video/PDF ke liye) ----------
+// Backend abhi nahi hai, isliye upload ki hui file ISI phone me rehti hai.
+function idbOpen(){return new Promise((res,rej)=>{
+  const r=indexedDB.open("taleem_files",1);
+  r.onupgradeneeded=()=>r.result.createObjectStore("files",{keyPath:"id"});
+  r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error);
+});}
+async function idbPut(id,blob,name){const db=await idbOpen();return new Promise((res,rej)=>{
+  const tx=db.transaction("files","readwrite");
+  tx.objectStore("files").put({id,blob,name:name||"",type:blob.type,size:blob.size,at:Date.now()});
+  tx.oncomplete=()=>res(true);tx.onerror=()=>rej(tx.error);
+});}
+async function idbGet(id){const db=await idbOpen();return new Promise((res,rej)=>{
+  const rq=db.transaction("files").objectStore("files").get(id);
+  rq.onsuccess=()=>res(rq.result||null);rq.onerror=()=>rej(rq.error);
+});}
+async function idbDel(id){try{const db=await idbOpen();db.transaction("files","readwrite").objectStore("files").delete(id);}catch(e){}}
+let objUrls=[];
+function blobUrl(blob){const u=URL.createObjectURL(blob);objUrls.push(u);return u;}
+function clearObjUrls(){objUrls.forEach(u=>URL.revokeObjectURL(u));objUrls=[];}
 async function sha256(t){try{const b=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(t));return[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,"0")).join("");}catch(e){let h=0;for(const c of t)h=(h*31+c.charCodeAt(0))>>>0;return"h"+h;}}
 
 // ---------- State ----------
@@ -194,8 +215,8 @@ function renderDetail(){
   <p class="meta" style="font-size:14px">${esc(c.desc||"")}</p>
   <div class="sec-head"><h3>📑 Lessons (${c.lessons.length})</h3></div>
   ${c.lessons.map((l,i)=>`<button class="lesson" onclick="${isEnrolled(c.id)?`startLearn('${c.id}',${i})`:`toast('Pehle enroll karo, phir lesson khulega')`}">
-    <span class="play">${l.kind==="text"?"📄":"▶"}</span>
-    <span><b>${esc(l.t)}</b><small>${l.kind==="text"?"Notes / Jankari":"Video — app ke andar chalega"}</small></span></button>`).join("")}
+    <span class="play">${l.kind==="text"||l.kind==="upload-pdf"||l.kind==="pdf-url"?"📄":"▶"}</span>
+    <span><b>${esc(l.t)}</b><small>${lessonKindLabel(l)}</small></span></button>`).join("")}
   ${c.quiz&&c.quiz.length?`<button class="btn btn-ghost mt" onclick="startQuiz('${c.id}')">📝 Test Do (${c.quiz.length} sawal)</button>`:""}`;
 }
 function ensureLogin(cb){
@@ -281,8 +302,13 @@ function renderLearn(){
   const l=c.lessons[curLesson]||c.lessons[0];
   const doneKey=me?me.mobile+":"+c.id:"";
   const done=DB.progress[doneKey]||[];
+  clearObjUrls();
   let player="";
   if(l&&(l.playlist||l.video))player=`<div class="video-wrap"><iframe src="${ytEmbed(l)}" allow="accelerometer; autoplay; encrypted-media; picture-in-picture" allowfullscreen></iframe></div>`;
+  else if(l&&l.kind==="upload-video")player=`<div class="video-wrap" id="upVideoBox"><div class="empty" style="color:#fff">⏳ Video load ho raha hai...</div></div>`;
+  else if(l&&l.kind==="upload-pdf")player=`<div id="upPdfBox"><div class="empty">⏳ PDF load ho raha hai...</div></div>`;
+  else if(l&&l.kind==="pdf-url")player=`<div class="pdf-wrap"><iframe src="${esc(l.pdfUrl)}"></iframe></div>
+    <button class="btn btn-ghost mt mb" onclick="location.href='${esc(l.pdfUrl)}'">⬇️ PDF Download / Kholo</button>`;
   else if(c.type==="info")player=`<div class="info-box">ℹ️ <b>Jankari course:</b> is source ka video app ke andar embed nahi hota. Neeche button se official portal app ke andar hi khulega — bahar browser me nahi jayega.</div>
     ${c.url?`<button class="btn btn-primary mb" onclick="location.href='${esc(c.url)}'">🌐 Official Portal Kholo (app ke andar)</button>`:""}`;
   $("#screen-learn").innerHTML=`
@@ -299,7 +325,27 @@ function renderLearn(){
   <div class="sec-head"><h3>📑 Saare Lessons</h3></div>
   ${c.lessons.map((x,i)=>`<button class="lesson ${done.includes(i)?'done':''}" onclick="curLesson=${i};renderLearn()">
     <span class="play">${done.includes(i)?"✓":(x.kind==="text"?"📄":"▶")}</span>
-    <span><b>${esc(x.t)}</b><small>${i===curLesson?"Abhi chal raha hai":(x.kind==="text"?"Notes / Jankari":"Video")}</small></span></button>`).join("")}`;
+    <span><b>${esc(x.t)}</b><small>${i===curLesson?"Abhi chal raha hai":lessonKindLabel(x)}</small></span></button>`).join("")}`;
+  if(l&&(l.kind==="upload-video"||l.kind==="upload-pdf"))fillUpload(l);
+}
+function lessonKindLabel(l){
+  return {"upload-video":"🎬 Upload ki hui Video","upload-pdf":"📄 PDF Notes","pdf-url":"📄 PDF Notes (link)","text":"Notes / Jankari"}[l.kind]||"Video";
+}
+async function fillUpload(l){
+  try{
+    const rec=await idbGet(l.fileId);
+    if(l.kind==="upload-video"){
+      const box=$("#upVideoBox");if(!box)return;
+      box.innerHTML=rec?`<video src="${blobUrl(rec.blob)}" controls playsinline style="width:100%;height:100%;background:#000"></video>`
+        :`<div class="empty" style="color:#fff">⚠️ Video file is phone me nahi mili.</div>`;
+    }else{
+      const box=$("#upPdfBox");if(!box)return;
+      if(!rec){box.innerHTML=`<div class="empty">⚠️ PDF file is phone me nahi mili.</div>`;return;}
+      const u=blobUrl(rec.blob);
+      box.innerHTML=`<div class="pdf-wrap"><iframe src="${u}"></iframe></div>
+      <a class="btn btn-mint mt mb" href="${u}" download="${esc(l.fileName||"notes.pdf")}">⬇️ PDF Download Karo</a>`;
+    }
+  }catch(e){toast("⚠️ File khul nahi payi");}
 }
 function markDone(){
   const k=me.mobile+":"+curCourse.id;
@@ -331,7 +377,8 @@ function renderQuiz(){
     else if(i===quizState.sel)cls+=" sel";
     return `<button class="${cls}" onclick="quizPick(${i})">${"ABCD"[i]}. ${esc(o)}</button>`;
   }).join("")}
-  ${quizState.answered?`<button class="btn btn-primary mt" onclick="quizNext()">${quizState.i+1<c.quiz.length?"Agla Sawal ›":"Result Dekho 🏆"}</button>`:""}`;
+  ${quizState.answered?`<div class="info-box">${quizState.sel===q.answer?"✅ <b>Sahi jawab!</b>":"❌ <b>Galat.</b> Sahi jawab: <b>"+"ABCD"[q.answer]+". "+esc(q.options[q.answer])+"</b>"}${q.exp?`<br>💡 ${esc(q.exp)}`:""}</div>
+  <button class="btn btn-primary mt" onclick="quizNext()">${quizState.i+1<c.quiz.length?"Agla Sawal ›":"Result Dekho 🏆"}</button>`:""}`;
 }
 function quizPick(i){
   if(quizState.answered)return;
@@ -466,7 +513,9 @@ function decideEnroll(id,ok){
 }
 function delCourse(id){
   if(!confirm("Ye course delete kar dein? Student ke My Courses se bhi hat jayega."))return;
-  DB.courses=DB.courses.filter(c=>c.id!==id);saveDB();toast("🗑️ Course delete ho gaya");renderAdmin();
+  const c=courseById(id);
+  if(c)(c.lessons||[]).forEach(l=>{if(l.fileId)idbDel(l.fileId);});
+  DB.courses=DB.courses.filter(x=>x.id!==id);saveDB();toast("🗑️ Course delete ho gaya");renderAdmin();
 }
 let courseDraft=null;
 function courseForm(id){
@@ -543,16 +592,60 @@ function saveCourse(id){
 function lessonForm(cid){
   openModal(`<h3>➕ Lesson Add Karo</h3>
   <label>Lesson ka Naam</label><input id="lfTitle" placeholder="Jaise: Chapter 1 — Parichay">
-  <label>YouTube Video / Playlist Link (app ke andar chalega)</label><input id="lfUrl" placeholder="https://youtube.com/watch?v=... ya playlist link">
+  <label>Lesson ka Type</label>
+  <select id="lfType">
+    <option value="youtube">▶️ YouTube Video / Playlist Link</option>
+    <option value="upload-video">🎬 Phone se Video Upload Karo</option>
+    <option value="upload-pdf">📄 Phone se PDF Upload Karo</option>
+    <option value="pdf-url">🔗 PDF ka Link (URL) Dalo</option>
+    <option value="text">📝 Sirf Notes (likha hua)</option>
+  </select>
+  <div id="lfYoutube"><label>YouTube Video / Playlist Link (app ke andar chalega)</label>
+  <input id="lfUrl" placeholder="https://youtube.com/watch?v=... ya playlist link"></div>
+  <div id="lfVideoFile" class="hidden"><label>Video File Chuno (phone se)</label>
+  <input type="file" id="lfVFile" accept="video/*">
+  <p class="meta">ℹ️ Upload ki hui video isi phone me save hogi aur app ke andar chalegi. Badi file me samay lagega.</p></div>
+  <div id="lfPdfFile" class="hidden"><label>PDF File Chuno (phone se)</label>
+  <input type="file" id="lfPFile" accept="application/pdf,.pdf">
+  <p class="meta">ℹ️ Upload ki hui PDF isi phone me save hogi — student app ke andar padh aur download kar sakega.</p></div>
+  <div id="lfPdfUrl" class="hidden"><label>PDF ka Link (URL)</label>
+  <input id="lfPUrl" placeholder="https://.../notes.pdf"></div>
   <label>Notes (chaaho to)</label><textarea id="lfNotes" rows="3" placeholder="Is lesson ke main points..."></textarea>
-  <button class="btn btn-primary mt" onclick="saveLesson('${cid}')">💾 Lesson Save Karo</button>`);
+  <button class="btn btn-primary mt" id="lfSave">💾 Lesson Save Karo</button>`);
+  const show=()=>{
+    const t=$("#lfType").value;
+    $("#lfYoutube").classList.toggle("hidden",t!=="youtube");
+    $("#lfVideoFile").classList.toggle("hidden",t!=="upload-video");
+    $("#lfPdfFile").classList.toggle("hidden",t!=="upload-pdf");
+    $("#lfPdfUrl").classList.toggle("hidden",t!=="pdf-url");
+  };
+  $("#lfType").addEventListener("change",show);show();
+  $("#lfSave").onclick=()=>saveLesson(cid);
 }
-function saveLesson(cid){
+async function saveLesson(cid){
   const t=$("#lfTitle").value.trim();if(t.length<2)return toast("Lesson ka naam likho");
-  const yt=parseYt($("#lfUrl").value);
-  const c=courseById(cid);
-  c.lessons.push({t,kind:(yt.video||yt.playlist)?"video":"text",...yt,notes:$("#lfNotes").value.trim()});
-  if(c.type==="info"&&(yt.video||yt.playlist))c.type="video";
+  const type=$("#lfType").value, notes=$("#lfNotes").value.trim();
+  const c=courseById(cid);let lesson={t,notes};
+  try{
+    if(type==="youtube"){
+      const yt=parseYt($("#lfUrl").value);
+      if(!yt.video&&!yt.playlist)return toast("Sahi YouTube link dalo");
+      lesson={...lesson,kind:"video",...yt};
+    }else if(type==="upload-video"||type==="upload-pdf"){
+      const f=(type==="upload-video"?$("#lfVFile"):$("#lfPFile")).files[0];
+      if(!f)return toast("Pehle file chuno");
+      const btn=$("#lfSave");btn.textContent="⏳ Upload ho raha hai...";btn.disabled=true;
+      const fid=uid();
+      await idbPut(fid,f,f.name);
+      lesson={...lesson,kind:type,fileId:fid,fileName:f.name,fileSize:f.size};
+    }else if(type==="pdf-url"){
+      const u=$("#lfPUrl").value.trim();
+      if(!/^https?:\/\//.test(u))return toast("Sahi PDF link dalo (https:// se shuru ho)");
+      lesson={...lesson,kind:"pdf-url",pdfUrl:u};
+    }else lesson={...lesson,kind:"text"};
+  }catch(e){return toast("⚠️ File save nahi ho payi — phone me jagah check karo");}
+  c.lessons.push(lesson);
+  if(c.type==="info")c.type="video";
   saveDB();closeModal();toast("💾 Lesson add ho gaya");renderAdmin();
 }
 function quizForm(cid){
@@ -562,13 +655,15 @@ function quizForm(cid){
   <label>Sawal</label><input id="qfQ" placeholder="Sawal likho">
   ${[0,1,2,3].map(i=>`<label>Option ${"ABCD"[i]}</label><input id="qfO${i}" placeholder="Option ${"ABCD"[i]}">`).join("")}
   <label>Sahi Jawab</label><select id="qfA">${[0,1,2,3].map(i=>`<option value="${i}">Option ${"ABCD"[i]}</option>`).join("")}</select>
+  <label>Jawab ki Samjhaish / Explanation (chaaho to — student ko jawab ke baad dikhegi)</label>
+  <textarea id="qfExp" rows="2" placeholder="Jaise: Kyunki 2+2=4 hota hai..."></textarea>
   <button class="btn btn-primary mt" onclick="saveQuiz('${cid}')">💾 Sawal Add Karo</button>`);
 }
 function saveQuiz(cid){
   const q=$("#qfQ").value.trim(),opts=[0,1,2,3].map(i=>$("#qfO"+i).value.trim());
   if(q.length<3||opts.some(o=>!o))return toast("Sawal aur chaaro option likho");
   const c=courseById(cid);c.quiz=c.quiz||[];
-  c.quiz.push({q,options:opts,answer:+$("#qfA").value});
+  c.quiz.push({q,options:opts,answer:+$("#qfA").value,exp:$("#qfExp").value.trim()});
   saveDB();toast("💾 Sawal add ho gaya ("+c.quiz.length+" sawal)");quizForm(cid);
 }
 function couponForm(){
