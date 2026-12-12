@@ -137,7 +137,7 @@ async function sbFlushPending(){
 // Purana data (quiz = sirf sawalon ki list) bhi bilkul waisa hi chalta hai.
 function packQuiz(c){
   const meta=c.meta||{};
-  const hasMeta=!!(meta.validity||(meta.features&&meta.features.length)||meta.studentsBase);
+  const hasMeta=!!(meta.validity||(meta.features&&meta.features.length)||meta.studentsBase||(meta.folders&&meta.folders.length));
   return hasMeta?{meta,questions:c.quiz||[]}:(c.quiz||[]);
 }
 function unpackQuiz(q){
@@ -412,7 +412,7 @@ async function sha256(t){try{const b=await crypto.subtle.digest("SHA-256",new Te
 // ---------- State ----------
 let me=null; // {name,mobile}
 try{me=JSON.parse(localStorage.getItem("tc_me")||"null");}catch(e){}
-let curScreen="home", navStack=[], curCourse=null, curLesson=0;
+let curScreen="home", navStack=[], curCourse=null, curLesson=0, curFolder=null;
 let catFilter="Sab", tabFilter="all", searchQ="";
 let adminUnlocked=false;
 
@@ -425,6 +425,7 @@ $("#modal").addEventListener("click",e=>{if(e.target.id==="modal")closeModal();}
 const NAV_SCREENS=["home","courses","tests","mycourses","profile"];
 function showScreen(name,push=true){
   if(curScreen==="mock"&&name!=="mock")stopMockTimer();
+  if(curScreen==="learn"&&name!=="learn")teardownPlayer();
   if(curScreen==="home"&&name!=="home")stopBannerAuto();
   if(push&&curScreen!==name)navStack.push(curScreen);
   curScreen=name;
@@ -435,7 +436,7 @@ function showScreen(name,push=true){
   $("#bottomnav").classList.toggle("hidden",name==="login");
   $("#topbar").classList.toggle("hidden",name==="login");
   $("#screens").scrollTop=0;
-  ({login:renderLogin,home:renderHome,courses:renderCourses,tests:renderTests,detail:renderDetail,learn:renderLearn,
+  ({login:renderLogin,home:renderHome,courses:renderCourses,tests:renderTests,detail:renderDetail,folder:renderFolder,learn:renderLearn,
     daily:renderDaily,leaderboard:renderLeaderboard,
     mycourses:renderMy,profile:renderProfile,announce:renderAnnounce,admin:renderAdmin}[name]||(()=>{}))();
 }
@@ -704,22 +705,90 @@ function renderTests(){
 function openCourse(id){curCourse=courseById(id);showScreen("detail");}
 function lessonRow(c,l,i){
   const open=isEnrolled(c.id)||l.demo;
-  return `<button class="lesson" onclick="${open?`startLearn('${c.id}',${i})`:`toast('🔒 Pehle enroll karo, phir ye lesson khulega')`}">
-    <span class="play">${l.kind==="text"||l.kind==="upload-pdf"||l.kind==="pdf-url"?"📄":"▶"}</span>
-    <span><b>${esc(l.t)}</b><small>${lessonKindLabel(l)}</small></span>
+  const done=me?(DB.progress[me.mobile+":"+c.id]||[]):[];
+  const isPdf=l.kind==="text"||l.kind==="upload-pdf"||l.kind==="pdf-url";
+  const thumb=l.video?`<span class="lesson-thumb"><img src="https://i.ytimg.com/vi/${esc(l.video)}/mqdefault.jpg" alt="" loading="lazy"><span class="lt-play">▶</span></span>`
+    :`<span class="play">${done.includes(i)?"✓":isPdf?"📄":"▶"}</span>`;
+  return `<button class="lesson ${done.includes(i)?'done':''}" onclick="${open?`startLearn('${c.id}',${i})`:`toast('🔒 Pehle enroll karo, phir ye lesson khulega')`}">
+    ${thumb}
+    <span class="lesson-main"><b>${esc(l.t)}</b><small>${i===curLesson&&curScreen==="learn"?"▶️ Abhi chal raha hai":lessonKindLabel(l)}${l.classPdfUrl?" • 📄 PDF notes bhi hai":""}</small></span>
+    ${l.classPdfUrl?'<span class="pdf-tag">📄 PDF</span>':""}
     ${l.demo&&!isEnrolled(c.id)?'<span class="demo-tag">🎬 DEMO</span>':open?"":'<span class="lock">🔒</span>'}</button>`;
 }
-function chaptersHtml(c){
-  // Lessons ko chapter ke hisaab se group karo (jis kram me pehle aaya)
-  const groups=[],seen={};
-  c.lessons.forEach((l,i)=>{
-    const ch=(l.chapter||"").trim()||"Saare Lessons";
-    if(!seen[ch]){seen[ch]={name:ch,items:[]};groups.push(seen[ch]);}
-    seen[ch].items.push([l,i]);
+// ---------- FOLDER SYSTEM (v1.5) ----------
+// Course ke andar content folder me rehta hai (Subject/Chapter ke folder).
+// Folder ki list course.meta.folders me save hoti hai (kram ke saath);
+// har lesson ka "chapter" uske folder ka naam hai (purana data bhi chalta hai).
+// Bina folder wala lesson "General" folder me dikhta hai — kuch khoyega nahi.
+const GENERAL_FOLDER="General";
+const folderOfLesson=l=>((l&&l.chapter)||"").trim()||GENERAL_FOLDER;
+function courseFolders(c){
+  const names=[],seen=new Set();
+  const add=n=>{n=(n||"").trim();if(n&&!seen.has(n)){seen.add(n);names.push(n);}};
+  ((c.meta&&c.meta.folders)||[]).forEach(f=>add(typeof f==="string"?f:f&&f.name));
+  (c.lessons||[]).forEach(l=>add((l.chapter||"").trim()));
+  if((c.lessons||[]).some(l=>!((l.chapter||"").trim())))add(GENERAL_FOLDER);
+  return names.map(name=>{
+    const items=[];
+    (c.lessons||[]).forEach((l,i)=>{if(folderOfLesson(l)===name)items.push([l,i]);});
+    const videos=items.filter(([l])=>!(l.kind==="text"||l.kind==="upload-pdf"||l.kind==="pdf-url")).length;
+    const pdfs=items.filter(([l])=>l.kind==="upload-pdf"||l.kind==="pdf-url"||l.classPdfUrl).length;
+    const demos=items.filter(([l])=>l.demo).length;
+    return{name,items,videos,pdfs,demos};
   });
-  const showHeads=groups.length>1||(groups.length===1&&groups[0].name!=="Saare Lessons");
-  return groups.map(g=>`${showHeads?`<div class="chapter-head">📂 ${esc(g.name)}</div>`:""}
-    ${g.items.map(([l,i])=>lessonRow(c,l,i)).join("")}`).join("");
+}
+function ensureFolder(c,name){
+  name=(name||"").trim();if(!name||name===GENERAL_FOLDER)return;
+  c.meta=c.meta||{};c.meta.folders=c.meta.folders||[];
+  const names=c.meta.folders.map(f=>typeof f==="string"?f:f.name);
+  if(!names.includes(name))c.meta.folders.push({id:uid(),name});
+}
+const FOLDER_COLORS=[["#2b3a9e","#0da888"],["#6d28d9","#db2777"],["#0f766e","#38bdf8"],
+  ["#b45309","#f59e0b"],["#1d4ed8","#7c3aed"],["#be123c","#f97316"],["#0369a1","#12c2a0"],["#4d7c0f","#0da888"]];
+function folderCard(c,f,fi){
+  const done=me?(DB.progress[me.mobile+":"+c.id]||[]):[];
+  const doneHere=f.items.filter(([,i])=>done.includes(i)).length;
+  const pct=f.items.length?Math.round(doneHere/f.items.length*100):0;
+  const col=FOLDER_COLORS[fi%FOLDER_COLORS.length];
+  const counts=[f.videos?`🎬 ${f.videos} video`:"",f.pdfs?`📄 ${f.pdfs} PDF`:"",
+    (!f.videos&&!f.pdfs)?"Abhi khaali hai":""].filter(Boolean).join(" • ");
+  return `<button class="folder-card" onclick="openFolder('${c.id}',${fi})">
+    <span class="folder-ico" style="background:linear-gradient(145deg,${col[0]},${col[1]})"><span class="folder-tab"></span>📁</span>
+    <span class="folder-main"><b>${esc(f.name)}</b><small>${counts}${f.demos&&!isEnrolled(c.id)?` • 🎬 ${f.demos} demo`:""}</small>
+    ${isEnrolled(c.id)&&f.items.length?`<span class="folder-prog"><span style="width:${pct}%"></span></span><small>${doneHere}/${f.items.length} pura (${pct}%)</small>`:""}</span>
+    <span class="folder-arr">›</span></button>`;
+}
+function foldersHtml(c){
+  const folders=courseFolders(c);
+  if(!folders.length)return `<div class="empty"><span class="big">📁</span>Abhi is course me koi folder/lesson nahi hai.</div>`;
+  return folders.map((f,fi)=>folderCard(c,f,fi)).join("");
+}
+function openFolder(cid,fi){
+  const c=courseById(cid);if(!c)return;
+  curCourse=c;curFolder=courseFolders(c)[fi]?courseFolders(c)[fi].name:GENERAL_FOLDER;
+  showScreen("folder");
+}
+function renderFolder(){
+  if(curCourse)curCourse=courseById(curCourse.id)||curCourse;
+  const c=curCourse;if(!c)return showScreen("home",false);
+  const folders=courseFolders(c);
+  const f=folders.find(x=>x.name===curFolder)||folders[0];
+  if(!f)return showScreen("detail",false);
+  curFolder=f.name;
+  const fi=folders.indexOf(f),col=FOLDER_COLORS[fi%FOLDER_COLORS.length];
+  const done=me?(DB.progress[me.mobile+":"+c.id]||[]):[];
+  const doneHere=f.items.filter(([,i])=>done.includes(i)).length;
+  $("#screen-folder").innerHTML=`
+  <div class="folder-hero" style="background:linear-gradient(125deg,${col[0]},${col[1]})">
+    <div class="fh-ico">📁</div>
+    <div><h1>${esc(f.name)}</h1>
+    <p>${esc(c.title)}<br>${f.videos?`🎬 ${f.videos} video`:""}${f.pdfs?` • 📄 ${f.pdfs} PDF`:""}${isEnrolled(c.id)&&f.items.length?` • ✅ ${doneHere}/${f.items.length} pura`:""}</p></div>
+  </div>
+  ${!isEnrolled(c.id)?`<div class="info-box">🔒 Poora folder kholne ke liye enroll karo${f.demos?` — 🎬 DEMO wale lesson bina enroll kiye chalenge`:""}.
+    <button style="color:var(--mint2);font-weight:800" onclick="showScreen('detail')">Course dekho ›</button></div>`:""}
+  <div class="sec-head"><h3>📑 Is Folder ke Lessons (${f.items.length})</h3></div>
+  ${f.items.length?f.items.map(([l,i])=>lessonRow(c,l,i)).join("")
+    :`<div class="empty"><span class="big">📁</span>Ye folder abhi khaali hai — jald hi lessons aayenge.</div>`}`;
 }
 function mockBest(cid,idx){
   if(!me)return null;
@@ -727,6 +796,7 @@ function mockBest(cid,idx){
   return atts.length?atts.sort((x,y)=>y.score-x.score)[0]:null;
 }
 function renderDetail(){
+  if(curCourse)curCourse=courseById(curCourse.id)||curCourse;
   const c=curCourse;if(!c)return showScreen("home",false);
   const enr=myEnroll(c.id), fp=finalPrice(c), enrolled=isEnrolled(c.id);
   const meta=c.meta||{}, sc=studentsCount(c);
@@ -769,8 +839,9 @@ function renderDetail(){
     ${m.demo&&!enrolled?'<span class="demo-tag">🎬 DEMO</span>':open?"":'<span class="lock">🔒</span>'}</button>`;}).join("")
   :`<div class="empty"><span class="big">📝</span>Abhi is series me mock test nahi hai.</div>`}`
   :`
-  <div class="sec-head"><h3>📑 Syllabus — Lessons (${c.lessons.length})</h3></div>
-  ${c.lessons.length?chaptersHtml(c):`<div class="empty"><span class="big">📑</span>Abhi lessons add nahi hue hain.</div>`}
+  <div class="sec-head"><h3>📁 Course ke Folders (${courseFolders(c).length})</h3></div>
+  <p class="meta" style="margin:-4px 2px 12px">Folder par tap karo — andar uske saare video aur PDF milenge.</p>
+  ${foldersHtml(c)}
   ${c.quiz&&c.quiz.length?`<button class="btn btn-ghost mt" onclick="${enrolled?`startQuiz('${c.id}')`:`toast('🔒 Pehle enroll karo, phir test khulega')`}">📝 Test Do (${c.quiz.length} sawal)</button>`:""}`}
   <div class="sticky-bar">${priceBlock}${stickyBtn}</div>`;
 }
@@ -1197,16 +1268,286 @@ async function fetchPlaylistVideos(listId,onProgress){
   }catch(e){}
   return null;
 }
+// ---------- APNA VIDEO PLAYER (v1.5) ----------
+// Upload kiye video ke liye poora apna player; YouTube video ke liye
+// YouTube IFrame API par apne controls ka overlay (controls=0), taaki
+// look apne app jaisa rahe. (YouTube ka chhota logo poori tarah hatana
+// mumkin nahi — jitna saaf ho sakta hai utna kiya hai.)
+let tcp={kind:null,yt:null,el:null,timer:null,hideTimer:null,ready:false,playing:false,seeking:false};
+let tcpSpeed=parseFloat(localStorage.getItem("tc_speed")||"1")||1;
+let ytApiState=0, ytApiQueue=[];
+function loadYtApi(cb){
+  if(window.YT&&window.YT.Player)return cb();
+  ytApiQueue.push(cb);
+  if(ytApiState)return;
+  ytApiState=1;
+  const prev=window.onYouTubeIframeAPIReady;
+  window.onYouTubeIframeAPIReady=()=>{
+    if(prev)try{prev();}catch(e){}
+    const q=ytApiQueue;ytApiQueue=[];q.forEach(f=>{try{f();}catch(e){}});
+  };
+  const tag=document.createElement("script");
+  tag.src="https://www.youtube.com/iframe_api";
+  document.head.appendChild(tag);
+}
+function fmtDur(sec){
+  sec=Math.max(0,Math.floor(sec||0));
+  const h=Math.floor(sec/3600),m=Math.floor(sec%3600/60),x=sec%60;
+  const mm=h?String(m).padStart(2,"0"):String(m),ss=String(x).padStart(2,"0");
+  return h?`${h}:${mm}:${ss}`:`${mm}:${ss}`;
+}
+function playerShellHtml(l){
+  return `<div class="tc-player" id="tcPlayer">
+    <div class="tcp-stage" id="tcpStage"></div>
+    <div class="tcp-shield" id="tcpShield" onclick="tcpTap()"></div>
+    <div class="tcp-top" id="tcpTop"><span class="tcp-title">${esc(l.t)}</span>
+      <span class="tcp-brand">🎓 Taleem Classes</span></div>
+    <div class="tcp-spinner" id="tcpSpinner"><span></span></div>
+    <button class="tcp-bigplay" id="tcpBigPlay" onclick="tcpToggle()" aria-label="Play">▶</button>
+    <div class="tcp-ended hidden" id="tcpEnded">
+      <b>✅ Video pura ho gaya</b>
+      <div class="flex" style="width:100%;max-width:340px">
+        <button class="btn btn-ghost btn-sm" onclick="tcpReplay()">↩️ Dobara Dekho</button>
+        <button class="btn btn-mint btn-sm" id="tcpNextBtn" onclick="tcpNext()">⏭️ Agla Video</button>
+      </div>
+    </div>
+    <div class="tcp-controls" id="tcpControls">
+      <div class="tcp-seekrow">
+        <span id="tcpCur">0:00</span>
+        <input type="range" id="tcpSeek" min="0" max="1000" value="0" step="1"
+          oninput="tcpSeekInput(this.value)" onchange="tcpSeekCommit(this.value)">
+        <span id="tcpDur">0:00</span>
+      </div>
+      <div class="tcp-btnrow">
+        <button class="tcp-btn" onclick="tcpSkip(-10)" title="10 second peeche">⏪<small>10</small></button>
+        <button class="tcp-btn main" id="tcpPlayBtn" onclick="tcpToggle()" title="Play/Pause">▶</button>
+        <button class="tcp-btn" onclick="tcpSkip(10)" title="10 second aage">⏩<small>10</small></button>
+        <button class="tcp-btn" id="tcpNextBtn2" onclick="tcpNext()" title="Agla video">⏭️</button>
+        <span class="tcp-spacer"></span>
+        <span class="tcp-speedwrap">
+          <button class="tcp-btn speed" id="tcpSpeedBtn" onclick="tcpSpeedMenu(event)">${tcpSpeed}x</button>
+          <span class="tcp-speedmenu hidden" id="tcpSpeedMenu">
+            ${[0.5,0.75,1,1.25,1.5,2].map(v=>`<button class="${v===tcpSpeed?'on':''}" onclick="tcpSetSpeed(${v})">${v}x${v===1?" (Normal)":""}</button>`).join("")}
+          </span>
+        </span>
+        <button class="tcp-btn" onclick="tcpFullscreen()" title="Fullscreen">⛶</button>
+      </div>
+    </div>
+  </div>`;
+}
+function tcpSetPlayingUI(playing){
+  tcp.playing=playing;
+  const bp=$("#tcpBigPlay"),pb=$("#tcpPlayBtn");
+  if(bp)bp.classList.toggle("hidden",playing);
+  if(pb)pb.textContent=playing?"⏸":"▶";
+  if(playing)tcpShowControls(true);else tcpShowControls(false);
+}
+function tcpShowControls(autoHide){
+  const p=$("#tcPlayer");if(!p)return;
+  p.classList.remove("controls-hidden");
+  clearTimeout(tcp.hideTimer);
+  if(autoHide)tcp.hideTimer=setTimeout(()=>{
+    const pp=$("#tcPlayer");
+    if(pp&&tcp.playing)pp.classList.add("controls-hidden");
+  },3000);
+}
+function tcpTap(){
+  const p=$("#tcPlayer");if(!p)return;
+  if(p.classList.contains("controls-hidden")){tcpShowControls(true);return;}
+  tcpToggle();
+}
+function tcpToggle(){
+  if(tcp.kind==="yt"&&tcp.yt&&tcp.ready){
+    if(tcp.playing)tcp.yt.pauseVideo();else tcp.yt.playVideo();
+  }else if(tcp.kind==="html5"&&tcp.el){
+    if(tcp.el.paused){const pr=tcp.el.play();if(pr&&pr.catch)pr.catch(()=>{});}else tcp.el.pause();
+  }
+  tcpShowControls(true);
+}
+function tcpCurTime(){
+  try{
+    if(tcp.kind==="yt"&&tcp.yt&&tcp.ready)return tcp.yt.getCurrentTime()||0;
+    if(tcp.kind==="html5"&&tcp.el)return tcp.el.currentTime||0;
+  }catch(e){}
+  return 0;
+}
+function tcpDuration(){
+  try{
+    if(tcp.kind==="yt"&&tcp.yt&&tcp.ready)return tcp.yt.getDuration()||0;
+    if(tcp.kind==="html5"&&tcp.el)return tcp.el.duration||0;
+  }catch(e){}
+  return 0;
+}
+function tcpSeekTo(sec){
+  sec=Math.max(0,sec);
+  try{
+    if(tcp.kind==="yt"&&tcp.yt&&tcp.ready)tcp.yt.seekTo(sec,true);
+    else if(tcp.kind==="html5"&&tcp.el)tcp.el.currentTime=sec;
+  }catch(e){}
+  tcpPaintTime(sec);
+}
+function tcpSkip(d){tcpSeekTo(tcpCurTime()+d);tcpShowControls(true);}
+function tcpSeekInput(v){
+  tcp.seeking=true;
+  const d=tcpDuration();if(d)tcpPaintTime(d*v/1000,true);
+}
+function tcpSeekCommit(v){
+  const d=tcpDuration();tcp.seeking=false;
+  if(d)tcpSeekTo(d*v/1000);
+  tcpShowControls(true);
+}
+function tcpPaintTime(cur,fromSeek){
+  const d=tcpDuration();
+  const curEl=$("#tcpCur"),durEl=$("#tcpDur"),seek=$("#tcpSeek");
+  if(curEl)curEl.textContent=fmtDur(cur);
+  if(durEl)durEl.textContent=fmtDur(d);
+  if(seek&&d&&!tcp.seeking){
+    seek.value=Math.round(cur/d*1000);
+    seek.style.background=`linear-gradient(90deg,var(--mint) ${cur/d*100}%,rgba(255,255,255,.35) ${cur/d*100}%)`;
+  }else if(seek&&d&&fromSeek){
+    seek.style.background=`linear-gradient(90deg,var(--mint) ${cur/d*100}%,rgba(255,255,255,.35) ${cur/d*100}%)`;
+  }
+}
+function tcpSpeedMenu(e){
+  if(e)e.stopPropagation();
+  const m=$("#tcpSpeedMenu");if(m)m.classList.toggle("hidden");
+  tcpShowControls(false);
+}
+function tcpSetSpeed(v){
+  tcpSpeed=v;localStorage.setItem("tc_speed",String(v));
+  try{
+    if(tcp.kind==="yt"&&tcp.yt&&tcp.ready)tcp.yt.setPlaybackRate(v);
+    if(tcp.kind==="html5"&&tcp.el)tcp.el.playbackRate=v;
+  }catch(e){}
+  const b=$("#tcpSpeedBtn");if(b)b.textContent=v+"x";
+  const m=$("#tcpSpeedMenu");
+  if(m){m.classList.add("hidden");
+    [...m.querySelectorAll("button")].forEach((x,i)=>x.classList.toggle("on",[0.5,0.75,1,1.25,1.5,2][i]===v));}
+  toast("⏩ Speed: "+v+"x");
+  tcpShowControls(true);
+}
+function tcpFullscreen(){
+  const p=$("#tcPlayer");if(!p)return;
+  try{
+    if(document.fullscreenElement)document.exitFullscreen();
+    else if(p.requestFullscreen)p.requestFullscreen();
+    else if(p.webkitRequestFullscreen)p.webkitRequestFullscreen();
+    else if(tcp.el&&tcp.el.webkitEnterFullscreen)tcp.el.webkitEnterFullscreen();
+  }catch(e){}
+  tcpShowControls(true);
+}
+function folderItemsOf(c,l){
+  const name=folderOfLesson(l);
+  const f=courseFolders(c).find(x=>x.name===name);
+  return f?f.items:(c.lessons||[]).map((x,i)=>[x,i]);
+}
+function nextLessonIdx(c){
+  const l=c.lessons[curLesson];if(!l)return -1;
+  const items=folderItemsOf(c,l);
+  const pos=items.findIndex(([,i])=>i===curLesson);
+  if(pos>=0&&pos<items.length-1)return items[pos+1][1];
+  return -1;
+}
+function tcpNext(){
+  const c=curCourse;if(!c)return;
+  const n=nextLessonIdx(c);
+  if(n<0)return toast("📁 Is folder ka ye aakhri video hai");
+  const nl=c.lessons[n];
+  if(!(isEnrolled(c.id)||nl.demo))return toast("🔒 Agla lesson band hai — pehle enroll karo");
+  curLesson=n;renderLearn();
+  $("#screens").scrollTop=0;
+}
+function tcpReplay(){
+  const e=$("#tcpEnded");if(e)e.classList.add("hidden");
+  tcpSeekTo(0);
+  if(tcp.kind==="yt"&&tcp.yt)tcp.yt.playVideo();
+  if(tcp.kind==="html5"&&tcp.el){const pr=tcp.el.play();if(pr&&pr.catch)pr.catch(()=>{});}
+}
+function tcpEnded(){
+  tcpSetPlayingUI(false);
+  const e=$("#tcpEnded");if(e)e.classList.remove("hidden");
+  const nb=$("#tcpNextBtn");
+  if(nb&&curCourse)nb.style.display=nextLessonIdx(curCourse)>=0?"":"none";
+  tcpShowControls(false);
+}
+function teardownPlayer(){
+  clearInterval(tcp.timer);clearTimeout(tcp.hideTimer);
+  try{if(tcp.yt&&tcp.yt.destroy)tcp.yt.destroy();}catch(e){}
+  try{if(tcp.el){tcp.el.pause();tcp.el.removeAttribute("src");tcp.el.load();}}catch(e){}
+  tcp={kind:null,yt:null,el:null,timer:null,hideTimer:null,ready:false,playing:false,seeking:false};
+}
+function initHtml5Player(src){
+  const stage=$("#tcpStage");if(!stage)return;
+  tcp.kind="html5";tcp.ready=false;
+  stage.innerHTML=`<video id="tcpVideo" src="${esc(src)}" playsinline preload="auto"></video>`;
+  const v=$("#tcpVideo");tcp.el=v;
+  v.playbackRate=tcpSpeed;
+  const spin=$("#tcpSpinner");
+  v.addEventListener("loadedmetadata",()=>{tcp.ready=true;if(spin)spin.classList.add("hidden");tcpPaintTime(0);});
+  v.addEventListener("waiting",()=>{if(spin)spin.classList.remove("hidden");});
+  v.addEventListener("playing",()=>{if(spin)spin.classList.add("hidden");tcpSetPlayingUI(true);});
+  v.addEventListener("pause",()=>{if(!v.ended)tcpSetPlayingUI(false);});
+  v.addEventListener("ended",tcpEnded);
+  v.addEventListener("timeupdate",()=>tcpPaintTime(v.currentTime));
+  const pr=v.play();if(pr&&pr.catch)pr.catch(()=>{if(spin)spin.classList.add("hidden");tcpSetPlayingUI(false);});
+}
+function initYtPlayer(l){
+  const stage=$("#tcpStage");if(!stage)return;
+  tcp.kind="yt";tcp.ready=false;
+  stage.innerHTML=`<div id="tcpYt"></div>`;
+  loadYtApi(()=>{
+    if(curScreen!=="learn"||!$("#tcpYt"))return;
+    const vars={controls:0,modestbranding:1,rel:0,playsinline:1,fs:0,disablekb:1,
+      iv_load_policy:3,autoplay:1,origin:location.origin};
+    if(l.playlist&&!l.video){vars.listType="playlist";vars.list=l.playlist;}
+    tcp.yt=new YT.Player("tcpYt",{
+      videoId:l.video||undefined,
+      playerVars:vars,
+      events:{
+        onReady:e=>{
+          tcp.ready=true;
+          const spin=$("#tcpSpinner");if(spin)spin.classList.add("hidden");
+          try{e.target.setPlaybackRate(tcpSpeed);}catch(err){}
+          tcpPaintTime(0);
+          e.target.playVideo();
+        },
+        onStateChange:e=>{
+          const spin=$("#tcpSpinner");
+          if(e.data===YT.PlayerState.PLAYING){if(spin)spin.classList.add("hidden");tcpSetPlayingUI(true);}
+          else if(e.data===YT.PlayerState.PAUSED)tcpSetPlayingUI(false);
+          else if(e.data===YT.PlayerState.BUFFERING){if(spin)spin.classList.remove("hidden");}
+          else if(e.data===YT.PlayerState.ENDED)tcpEnded();
+          else if(e.data===YT.PlayerState.CUED){if(spin)spin.classList.add("hidden");tcpSetPlayingUI(false);}
+        },
+        onError:()=>{
+          const spin=$("#tcpSpinner");if(spin)spin.classList.add("hidden");
+          toast("⚠️ Video chal nahi paya — internet check karke dobara kholo");
+        }
+      }});
+    clearInterval(tcp.timer);
+    tcp.timer=setInterval(()=>{if(tcp.kind==="yt"&&tcp.ready&&!tcp.seeking)tcpPaintTime(tcpCurTime());},400);
+  });
+}
+function classPdfHtml(l){
+  if(!l||!l.classPdfUrl)return "";
+  return `<div class="class-pdf">
+    <div class="sec-head" style="margin-top:18px"><h3>📄 Is Class ka PDF Notes</h3></div>
+    <div class="pdf-wrap class-pdf-view"><iframe src="${esc(l.classPdfUrl)}"></iframe></div>
+    <button class="btn btn-mint mt" onclick="location.href='${esc(l.classPdfUrl)}'">⬇️ PDF Download Karo</button>
+  </div>`;
+}
 function renderLearn(){
+  if(curCourse)curCourse=courseById(curCourse.id)||curCourse;
   const c=curCourse;if(!c)return showScreen("home",false);
+  if(curLesson>=c.lessons.length)curLesson=0;
   const l=c.lessons[curLesson]||c.lessons[0];
   const doneKey=me?me.mobile+":"+c.id:"";
   const done=DB.progress[doneKey]||[];
+  teardownPlayer();
   clearObjUrls();
+  const isVideo=l&&(l.video||l.playlist||l.kind==="upload-video");
   let player="";
-  if(l&&(l.playlist||l.video))player=`<div class="video-wrap"><iframe src="${ytEmbed(l)}" allow="accelerometer; autoplay; encrypted-media; picture-in-picture" allowfullscreen></iframe></div>`;
-  else if(l&&l.kind==="upload-video"&&l.fileUrl)player=`<div class="video-wrap"><video src="${esc(l.fileUrl)}" controls playsinline preload="metadata" style="width:100%;height:100%;background:#000"></video></div>`;
-  else if(l&&l.kind==="upload-video")player=`<div class="video-wrap" id="upVideoBox"><div class="empty" style="color:#fff">⏳ Video load ho raha hai...</div></div>`;
+  if(isVideo)player=playerShellHtml(l);
   else if(l&&l.kind==="upload-pdf"&&l.fileUrl)player=`<div class="pdf-wrap"><iframe src="${esc(l.fileUrl)}"></iframe></div>
     <button class="btn btn-mint mt mb" onclick="location.href='${esc(l.fileUrl)}'">⬇️ PDF Download Karo</button>`;
   else if(l&&l.kind==="upload-pdf")player=`<div id="upPdfBox"><div class="empty">⏳ PDF load ho raha hai...</div></div>`;
@@ -1214,24 +1555,28 @@ function renderLearn(){
     <button class="btn btn-ghost mt mb" onclick="location.href='${esc(l.pdfUrl)}'">⬇️ PDF Download / Kholo</button>`;
   else if(c.type==="info")player=`<div class="info-box">ℹ️ <b>Jankari course:</b> is source ka video app ke andar embed nahi hota. Neeche button se official portal app ke andar hi khulega — bahar browser me nahi jayega.</div>
     ${c.url?`<button class="btn btn-primary mb" onclick="location.href='${esc(c.url)}'">🌐 Official Portal Kholo (app ke andar)</button>`:""}`;
+  const folderName=l?folderOfLesson(l):GENERAL_FOLDER;
+  const items=l?folderItemsOf(c,l):[];
+  const pos=items.findIndex(([,i])=>i===curLesson);
   $("#screen-learn").innerHTML=`
   ${!isEnrolled(c.id)&&l&&l.demo?`<div class="info-box" style="margin-top:0">🎬 Ye <b>Demo lesson</b> hai — poora course lene ke liye enroll karo. <button style="color:var(--mint2);font-weight:800" onclick="showScreen('detail')">Course dekho ›</button></div>`:""}
   ${player}
   <h1 class="title" style="font-size:18px">${esc(l?l.t:"")}</h1>
-  <div class="meta">${esc(c.title)} • ${esc(c.src||"Taleem Classes")}</div>
+  <div class="meta">📁 ${esc(folderName)} • ${esc(c.title)} • ${esc(c.src||"Taleem Classes")}${pos>=0?` • Video ${pos+1}/${items.length}`:""}</div>
   <div class="progress"><span style="width:${progressPct(c.id)}%"></span></div>
   <div class="meta">${progressPct(c.id)}% course pura • ${done.length}/${c.lessons.length} lesson ho gaye</div>
+  ${classPdfHtml(l)}
   ${l&&l.notes?`<div class="row-card mt"><b>📝 Notes</b><p class="meta mt" style="white-space:pre-line;font-size:14px;color:var(--ink)">${esc(l.notes)}</p></div>`:""}
   ${c.quiz&&c.quiz.length?`<button class="btn btn-ghost mt" onclick="startQuiz('${c.id}')">📝 Is Course ka Test Do</button>`:""}
-  <div class="sec-head"><h3>📑 Saare Lessons</h3></div>
-  ${c.lessons.map((x,i)=>{
-    const open=isEnrolled(c.id)||x.demo;
-    const head=(x.chapter&&x.chapter!==(c.lessons[i-1]||{}).chapter)?`<div class="chapter-head">📂 ${esc(x.chapter)}</div>`:"";
-    return head+`<button class="lesson ${done.includes(i)?'done':''}" onclick="${open?`curLesson=${i};renderLearn()`:`toast('🔒 Pehle enroll karo, phir ye lesson khulega')`}">
-    <span class="play">${done.includes(i)?"✓":(x.kind==="text"?"📄":"▶")}</span>
-    <span><b>${esc(x.t)}</b><small>${i===curLesson?"Abhi chal raha hai":lessonKindLabel(x)}</small></span>
-    ${x.demo&&!isEnrolled(c.id)?'<span class="demo-tag">🎬 DEMO</span>':open?"":'<span class="lock">🔒</span>'}</button>`;}).join("")}`;
-  if(l&&(l.kind==="upload-video"||l.kind==="upload-pdf")&&!l.fileUrl)fillUpload(l);
+  <div class="sec-head"><h3>📁 ${esc(folderName)} — ${pos>=0&&pos<items.length-1?"Agle Video":"Saare Video"}</h3></div>
+  ${items.map(([x,i])=>lessonRow(c,x,i)).join("")}`;
+  if(isVideo){
+    if(l.video||l.playlist)initYtPlayer(l);
+    else if(l.fileUrl)initHtml5Player(l.fileUrl);
+    else fillUpload(l);
+    const nb2=$("#tcpNextBtn2");
+    if(nb2)nb2.style.opacity=nextLessonIdx(c)>=0?"1":".35";
+  }
   // Progress apne aap gina jata hai — lesson khulte hi pura mark ho jata hai,
   // alag se "Pura ho gaya" button dabane ki zaroorat nahi.
   autoMarkDone(c);
@@ -1246,15 +1591,16 @@ function autoMarkDone(c){
   if(progressPct(c.id)===100)setTimeout(()=>toast("🏆 Badhai ho! Poora course pura ho gaya!"),400);
 }
 function lessonKindLabel(l){
-  return {"upload-video":"🎬 Upload ki hui Video","upload-pdf":"📄 PDF Notes","pdf-url":"📄 PDF Notes (link)","text":"Notes / Jankari"}[l.kind]||"Video";
+  return {"upload-video":"🎬 Upload ki hui Video","upload-pdf":"📄 PDF Notes","pdf-url":"📄 PDF Notes (link)","text":"Notes / Jankari"}[l.kind]||"🎬 Video";
 }
 async function fillUpload(l){
   try{
     const rec=await idbGet(l.fileId);
     if(l.kind==="upload-video"){
-      const box=$("#upVideoBox");if(!box)return;
-      box.innerHTML=rec?`<video src="${blobUrl(rec.blob)}" controls playsinline style="width:100%;height:100%;background:#000"></video>`
-        :`<div class="empty" style="color:#fff">⚠️ Video file is phone me nahi mili.</div>`;
+      if(rec)initHtml5Player(blobUrl(rec.blob));
+      else{const stage=$("#tcpStage");
+        if(stage)stage.innerHTML=`<div class="empty" style="color:#fff">⚠️ Video file is phone me nahi mili.</div>`;
+        const spin=$("#tcpSpinner");if(spin)spin.classList.add("hidden");}
     }else{
       const box=$("#upPdfBox");if(!box)return;
       if(!rec){box.innerHTML=`<div class="empty">⚠️ PDF file is phone me nahi mili.</div>`;return;}
@@ -1557,7 +1903,7 @@ function renderProfile(){
   ${DB.settings.support?`<button class="menu-item" onclick="location.href='https://wa.me/91${esc(DB.settings.support.replace(/\D/g,'').slice(-10))}'"><span class="mi">💬</span>Madad (WhatsApp)<span class="arr">›</span></button>`:""}
   <button class="menu-item" onclick="adminGate()"><span class="mi">👨‍💼</span>Admin Panel<span class="arr">🔒 ›</span></button>
   ${me?`<button class="menu-item" onclick="authLogout()"><span class="mi">🚪</span>Logout<span class="arr">›</span></button>`:""}
-  <p class="meta" style="text-align:center;margin-top:18px">Taleem Classes v1.4</p>`;
+  <p class="meta" style="text-align:center;margin-top:18px">Taleem Classes v1.5</p>`;
 }
 function renderAnnounce(){
   $("#screen-announce").innerHTML=`<div class="sec-head" style="margin-top:2px"><h3>📢 Announcements</h3></div>`+
@@ -1614,6 +1960,7 @@ function renderAdmin(){
       <div class="meta">${esc(c.cat)} • ${c.free?"FREE":inr(finalPrice(c))} • ${c.lessons.length} lesson ${c.type==="info"?"• ℹ️ Jankari":""} • 👥 ${studentsCount(c)} students</div>
       <div class="flex mt"><button class="btn btn-ghost btn-sm" onclick="courseForm('${c.id}')">✏️ Edit</button>
       <button class="btn btn-ghost btn-sm" onclick="lessonForm('${c.id}')">➕ Lesson</button>
+      <button class="btn btn-ghost btn-sm" onclick="foldersManager('${c.id}')">📁 Folders (${courseFolders(c).length})</button>
       <button class="btn btn-ghost btn-sm" onclick="lessonsManager('${c.id}')">📑 Lessons</button>
       <button class="btn btn-ghost btn-sm" onclick="quizForm('${c.id}')">📝 Quiz</button>
       <button class="btn btn-danger btn-sm" onclick="delCourse('${c.id}')">🗑️</button></div></div>`).join("")}`;
@@ -1635,6 +1982,7 @@ function renderAdmin(){
     <input type="date" id="adDate" value="${key}" onchange="adminDailyDate=this.value;renderAdmin()">
     <div class="sec-head"><h3>${key} ke Sawal (${qs.length})</h3></div>
     ${qs.map((q,i)=>`<div class="mini-row"><span class="grow"><b>${i+1}. ${esc(q.q)}</b><small>Sahi: ${"ABCD"[q.answer]}. ${esc(q.options[q.answer])}</small></span>
+      <button class="btn btn-ghost btn-sm" onclick="dailyQForm('${key}',${i})" title="Sawal edit karo">✏️</button>
       <button class="btn btn-danger btn-sm" onclick="delDailyQ('${key}',${i})">🗑️</button></div>`).join("")||'<p class="meta">Is date par abhi koi sawal nahi hai.</p>'}
     <button class="btn btn-mint mt" onclick="dailyQForm('${key}')">➕ Is Date par Sawal Jodo</button>
     ${dates.length?`<div class="sec-head"><h3>📅 Pichhli Dates</h3></div>
@@ -1862,7 +2210,7 @@ function delCourse(id){
   const c=courseById(id);
   if(c){
     (c.lessons||[]).forEach(l=>{if(l.fileId)idbDel(l.fileId);});
-    deleteFromStorage([c.thumb,...(c.lessons||[]).map(l=>l.fileUrl)]);
+    deleteFromStorage([c.thumb,...(c.lessons||[]).flatMap(l=>[l.fileUrl,l.classPdfUrl])]);
   }
   DB.courses=DB.courses.filter(x=>x.id!==id);saveDB();
   sbWrite("DELETE","/rest/v1/tc_courses?id=eq."+encodeURIComponent(id));
@@ -1969,7 +2317,7 @@ async function saveCourse(id){
     price:+$("#cfPrice").value||0,discount:Math.min(100,+$("#cfDisc").value||0),
     free:$("#cfFree").checked,desc:$("#cfDesc").value.trim(),src:"Taleem Classes",
     type:courseDraft.type||"video",rating:(id&&courseById(id).rating)||4.8,
-    meta:{validity:$("#cfValidity").value.trim(),features,
+    meta:{...((id&&courseById(id).meta)||{}),validity:$("#cfValidity").value.trim(),features,
       studentsBase:Math.max(0,+$("#cfStudents").value||0)}};
   let saved;
   if(id){Object.assign(courseById(id),data);saved=courseById(id);}
@@ -1981,7 +2329,7 @@ async function saveCourse(id){
 let lessonDraft=null;
 function lessonForm(cid){
   const c=courseById(cid);
-  const chapters=[...new Set((c.lessons||[]).map(l=>(l.chapter||"").trim()).filter(Boolean))];
+  const folderNames=courseFolders(c).map(f=>f.name).filter(n=>n!==GENERAL_FOLDER);
   lessonDraft={playlistVideos:null,playlistTitle:"",singleVideoId:""};
   openModal(`<h3>➕ Lesson Add Karo</h3>
   <label>Lesson ka Type Chuno</label>
@@ -2019,9 +2367,20 @@ function lessonForm(cid){
   <input id="lfPUrl" placeholder="https://.../notes.pdf"></div>
 
   <label>Lesson ka Naam</label><input id="lfTitle" placeholder="Jaise: Parichay — Pehla Lesson">
-  <label>📂 Chapter ka Naam (syllabus me group hoga)</label>
-  <input id="lfChapter" list="lfChapters" placeholder="Jaise: Chapter 1 — Buniyadi Baatein">
-  <datalist id="lfChapters">${chapters.map(ch=>`<option value="${esc(ch)}">`).join("")}</datalist>
+  <label>📁 Folder Chuno (lesson is folder ke andar dikhega)</label>
+  <select id="lfFolder">
+    <option value="">📁 General (bina folder)</option>
+    ${folderNames.map(n=>`<option value="${esc(n)}">📁 ${esc(n)}</option>`).join("")}
+  </select>
+  <label>Ya Naya Folder Banao (naam likho)</label>
+  <input id="lfNewFolder" placeholder="Jaise: Chapter 1 — Buniyadi Baatein">
+  <div id="lfClassPdf">
+    <label>📄 Is Class ka PDF Notes (video ke neeche dikhega — chaaho to)</label>
+    <input type="file" id="lfClassPdfFile" accept="application/pdf,.pdf">
+    <label>Ya Class PDF ka Link (URL)</label>
+    <input id="lfClassPdfUrl" placeholder="https://.../class-notes.pdf">
+    <p class="meta">ℹ️ Student video kholega to video ke bilkul neeche ye PDF milega — wahi padh sakega aur download bhi kar sakega.</p>
+  </div>
   <label class="check-row" style="margin-top:12px"><input type="checkbox" id="lfDemo"> 🎬 Ye DEMO lesson hai (bina enroll kiye chalega)</label>
   <label>Notes (chaaho to)</label><textarea id="lfNotes" rows="3" placeholder="Is lesson ke main points..."></textarea>
   <button class="btn btn-primary mt" id="lfSave">💾 Lesson Save Karo</button>`);
@@ -2033,6 +2392,7 @@ function lessonForm(cid){
     $("#lfVideoFile").classList.toggle("hidden",t!=="upload-video");
     $("#lfPdfFile").classList.toggle("hidden",t!=="upload-pdf");
     $("#lfPdfUrl").classList.toggle("hidden",t!=="pdf-url");
+    $("#lfClassPdf").classList.toggle("hidden",t==="yt-playlist"||t==="upload-pdf"||t==="pdf-url");
     $("#lfSave").textContent=t==="yt-playlist"?"💾 Saare Video Lesson Bana Kar Save Karo":"💾 Lesson Save Karo";
   };
   $("#lfType").addEventListener("change",show);show();
@@ -2079,7 +2439,7 @@ function lessonForm(cid){
     lessonDraft.playlistVideos=res.videos;
     lessonDraft.playlistTitle=res.title||"";
     lessonDraft.playlistId=yt.playlist;
-    if(res.title&&!$("#lfChapter").value.trim())$("#lfChapter").value=res.title;
+    if(res.title&&!$("#lfFolder").value&&!$("#lfNewFolder").value.trim())$("#lfNewFolder").value=res.title;
     const existing=new Set((c.lessons||[]).map(l=>l.video).filter(Boolean));
     const naye=res.videos.filter(v=>!existing.has(v.videoId)).length;
     box.innerHTML=`<div class="info-box">✅ <b>${esc(res.title||"Playlist")}</b><br>
@@ -2091,29 +2451,55 @@ function lessonForm(cid){
   };
   $("#lfSave").onclick=()=>saveLesson(cid);
 }
+function chosenFolder(){
+  const nf=$("#lfNewFolder")?$("#lfNewFolder").value.trim():"";
+  if(nf)return nf;
+  return $("#lfFolder")?$("#lfFolder").value.trim():"";
+}
+async function readClassPdf(btn){
+  // Lesson ke saath judne wala class PDF: file upload ya link. Kuch na ho to null.
+  const fileEl=$("#lfClassPdfFile"),urlEl=$("#lfClassPdfUrl");
+  const f=fileEl&&fileEl.files?fileEl.files[0]:null;
+  const u=urlEl?urlEl.value.trim():"";
+  if(f){
+    if(f.size>SB_MAX_FILE)throw new Error("Class PDF 50 MB se badi hai — chhoti PDF upload karo");
+    const url=await uploadToStorage(f,"pdfs",pct=>{
+      if(btn)btn.textContent="⏳ Class PDF upload ho raha hai... "+pct+"%";});
+    return{url,name:f.name};
+  }
+  if(u){
+    if(!/^https?:\/\//.test(u))throw new Error("Class PDF ka sahi link dalo (https:// se shuru ho)");
+    return{url:u,name:"Class Notes.pdf"};
+  }
+  return null;
+}
 async function saveLesson(cid){
   const type=$("#lfType").value, notes=$("#lfNotes").value.trim();
-  const chapter=$("#lfChapter").value.trim(), demo=$("#lfDemo").checked;
+  const chapter=chosenFolder(), demo=$("#lfDemo").checked;
   const c=courseById(cid);
+  const btn=$("#lfSave");
   try{
     if(type==="yt-playlist"){
       if(!lessonDraft||!lessonDraft.playlistVideos||!lessonDraft.playlistVideos.length)
         return toast("Pehle \"🔍 Playlist ke Video Lao\" dabao");
+      const folder=chapter||lessonDraft.playlistTitle||"";
+      ensureFolder(c,folder);
       const existing=new Set((c.lessons||[]).map(l=>l.video).filter(Boolean));
       let added=0;
       lessonDraft.playlistVideos.forEach(v=>{
         if(existing.has(v.videoId))return;
-        c.lessons.push({t:v.title,notes:"",chapter:chapter||lessonDraft.playlistTitle||"",
+        c.lessons.push({t:v.title,notes:"",chapter:folder,
           demo,kind:"video",video:v.videoId});
         added++;
       });
       if(!added)return toast("Saare video pehle se course me hain — kuch naya nahi juda");
       if(c.type==="info")c.type="video";
       saveDB();pushCourse(c);closeModal();
-      toast(`🎉 ${added} video lesson ban gaye — sab students ko dikhenge!`);
+      toast(`🎉 ${added} video lesson ban gaye${folder?` — 📁 "${folder}" folder me`:""} — sab students ko dikhenge!`);
       renderAdmin();return;
     }
     const t=$("#lfTitle").value.trim();
+    let lesson=null;
     if(type==="yt-single"){
       const yt=parseYt($("#lfSingleUrl").value);
       if(!yt.video)return toast(yt.playlist
@@ -2121,47 +2507,63 @@ async function saveLesson(cid){
         :"Sahi single video link dalo");
       let title=t;
       if(!title){title=await fetchYtTitle(yt.video)||"YouTube Video";}
-      c.lessons.push({t:title,notes,chapter,demo,kind:"video",video:yt.video});
+      lesson={t:title,notes,chapter,demo,kind:"video",video:yt.video};
     }else if(type==="upload-video"||type==="upload-pdf"){
       if(t.length<2)return toast("Lesson ka naam likho");
       const f=(type==="upload-video"?$("#lfVFile"):$("#lfPFile")).files[0];
       if(!f)return toast("Pehle file chuno");
       if(f.size>SB_MAX_FILE)return toast("⚠️ File 50 MB se badi hai ("+Math.round(f.size/1048576)+" MB) — free server par ek file zyada se zyada 50 MB ja sakti hai. Video ko chhota/compress karke upload karo, ya YouTube link use karo");
-      const btn=$("#lfSave");btn.disabled=true;btn.textContent="⏳ Server par upload ho raha hai... 0%";
-      try{
-        const fileUrl=await uploadToStorage(f,type==="upload-video"?"videos":"pdfs",
-          pct=>{btn.textContent="⏳ Server par upload ho raha hai... "+pct+"%";});
-        c.lessons.push({t,notes,chapter,demo,kind:type,fileUrl,fileName:f.name,fileSize:f.size});
-      }catch(err){
-        btn.disabled=false;btn.textContent="💾 Lesson Save Karo";
-        return toast("⚠️ "+err.message);
-      }
+      btn.disabled=true;btn.textContent="⏳ Server par upload ho raha hai... 0%";
+      const fileUrl=await uploadToStorage(f,type==="upload-video"?"videos":"pdfs",
+        pct=>{btn.textContent="⏳ Server par upload ho raha hai... "+pct+"%";});
+      lesson={t,notes,chapter,demo,kind:type,fileUrl,fileName:f.name,fileSize:f.size};
     }else if(type==="pdf-url"){
       if(t.length<2)return toast("Lesson ka naam likho");
       const u=$("#lfPUrl").value.trim();
       if(!/^https?:\/\//.test(u))return toast("Sahi PDF link dalo (https:// se shuru ho)");
-      c.lessons.push({t,notes,chapter,demo,kind:"pdf-url",pdfUrl:u});
+      lesson={t,notes,chapter,demo,kind:"pdf-url",pdfUrl:u};
     }else{
       if(t.length<2)return toast("Lesson ka naam likho");
-      c.lessons.push({t,notes,chapter,demo,kind:"text"});
+      lesson={t,notes,chapter,demo,kind:"text"};
     }
-  }catch(e){return toast("⚠️ Lesson save nahi ho paya — dobara try karo");}
+    // Video ke neeche dikhne wala class PDF (agar diya ho)
+    if(type!=="upload-pdf"&&type!=="pdf-url"){
+      btn.disabled=true;
+      const cp=await readClassPdf(btn);
+      if(cp){lesson.classPdfUrl=cp.url;lesson.classPdfName=cp.name;}
+    }
+    ensureFolder(c,chapter);
+    c.lessons.push(lesson);
+  }catch(e){
+    btn.disabled=false;btn.textContent="💾 Lesson Save Karo";
+    return toast("⚠️ "+(e.message||"Lesson save nahi ho paya — dobara try karo"));
+  }
   if(c.type==="info")c.type="video";
-  saveDB();pushCourse(c);closeModal();toast("💾 Lesson add ho gaya — sab students ko dikhega");renderAdmin();
+  saveDB();pushCourse(c);closeModal();
+  toast(`💾 Lesson add ho gaya${chapter?` — 📁 "${chapter}" folder me`:""} — sab students ko dikhega`);
+  renderAdmin();
 }
 // ---------- Lessons / Mocks manager (admin) ----------
 function lessonsManager(cid){
   const c=courseById(cid);
+  const folders=courseFolders(c);
   openModal(`<h3>📑 Lessons — ${esc(c.title)}</h3>
-  <p class="meta">Demo lesson bina enroll kiye chalta hai — student ko course ka swad milta hai.</p>
-  ${c.lessons.length?c.lessons.map((l,i)=>`<div class="mini-row">
-    <span class="grow"><b>${i+1}. ${esc(l.t)}</b><small>${l.chapter?"📂 "+esc(l.chapter)+" • ":""}${lessonKindLabel(l)}${l.demo?" • 🎬 DEMO":""}</small></span>
-    ${i>0?`<button class="btn btn-ghost btn-sm" onclick="moveLesson('${cid}',${i},-1)" title="Upar karo">⬆️</button>`:""}
-    ${i<c.lessons.length-1?`<button class="btn btn-ghost btn-sm" onclick="moveLesson('${cid}',${i},1)" title="Neeche karo">⬇️</button>`:""}
-    <button class="btn btn-ghost btn-sm" onclick="toggleLessonDemo('${cid}',${i})">${l.demo?"Demo Hatao":"🎬 Demo"}</button>
-    <button class="btn btn-danger btn-sm" onclick="delLesson('${cid}',${i})">🗑️</button></div>`).join("")
-  :'<p class="meta">Abhi koi lesson nahi hai.</p>'}
-  <button class="btn btn-mint mt" onclick="lessonForm('${cid}')">➕ Naya Lesson</button>`);
+  <p class="meta">Lessons folder ke hisaab se dikh rahe hain. ✏️ Edit se naam, folder, demo, notes aur class PDF badal sakte ho.</p>
+  <div class="flex">
+    <button class="btn btn-mint btn-sm" onclick="lessonForm('${cid}')">➕ Naya Lesson</button>
+    <button class="btn btn-ghost btn-sm" onclick="foldersManager('${cid}')">📁 Folders Manage Karo</button>
+  </div>
+  ${folders.length?folders.map(f=>`
+    <div class="chapter-head">📁 ${esc(f.name)} <small style="color:var(--mut);font-weight:600">(${f.items.length} lesson)</small></div>
+    ${f.items.length?f.items.map(([l,i])=>`<div class="mini-row">
+      <span class="grow"><b>${i+1}. ${esc(l.t)}</b><small>${lessonKindLabel(l)}${l.classPdfUrl?" • 📄 Class PDF hai":""}${l.demo?" • 🎬 DEMO":""}</small></span>
+      ${i>0?`<button class="btn btn-ghost btn-sm" onclick="moveLesson('${cid}',${i},-1)" title="Upar karo">⬆️</button>`:""}
+      ${i<c.lessons.length-1?`<button class="btn btn-ghost btn-sm" onclick="moveLesson('${cid}',${i},1)" title="Neeche karo">⬇️</button>`:""}
+      <button class="btn btn-ghost btn-sm" onclick="lessonEditForm('${cid}',${i})" title="Edit karo">✏️</button>
+      <button class="btn btn-ghost btn-sm" onclick="toggleLessonDemo('${cid}',${i})">${l.demo?"Demo Hatao":"🎬 Demo"}</button>
+      <button class="btn btn-danger btn-sm" onclick="delLesson('${cid}',${i})">🗑️</button></div>`).join("")
+      :'<p class="meta">Ye folder khaali hai.</p>'}`).join("")
+  :'<p class="meta">Abhi koi lesson nahi hai.</p>'}`);
 }
 function moveLesson(cid,i,dir){
   const c=courseById(cid),j=i+dir;
@@ -2178,26 +2580,183 @@ function delLesson(cid,i){
   if(!confirm(`"${c.lessons[i].t}" lesson delete kar dein?`))return;
   const l=c.lessons[i];
   if(l.fileId)idbDel(l.fileId);
-  deleteFromStorage([l.fileUrl]);
+  deleteFromStorage([l.fileUrl,l.classPdfUrl]);
   c.lessons.splice(i,1);saveDB();pushCourse(c);
   toast("🗑️ Lesson delete ho gaya");lessonsManager(cid);
 }
-function mockForm(cid){
-  openModal(`<h3>➕ Mock Test Banao</h3>
-  <label>Mock Test ka Naam</label><input id="mfTitle" placeholder="Jaise: Mock Test 1 — Poora Syllabus">
-  <div class="flex"><div><label>⏱️ Samay (minute)</label><input id="mfTime" type="number" value="30" min="1" max="300"></div>
-  <div><label>Negative Marking</label><select id="mfNeg">
-    <option value="0">Nahi hai</option><option value="0.25">-0.25 har galat par</option>
-    <option value="0.5">-0.5 har galat par</option><option value="1">-1 har galat par</option>
-  </select></div></div>
-  <label class="check-row" style="margin-top:12px"><input type="checkbox" id="mfDemo"> 🎬 Ye DEMO mock hai (bina enroll kiye chalega)</label>
-  <button class="btn btn-primary mt" onclick="saveMock('${cid}')">💾 Mock Test Banao — Phir Sawal Jodo</button>`);
+// ---------- FOLDERS MANAGE (admin) ----------
+function foldersManager(cid){
+  const c=courseById(cid);
+  const folders=courseFolders(c);
+  openModal(`<h3>📁 Folders — ${esc(c.title)}</h3>
+  <p class="meta">Student ko course kholte hi ye folder dikhenge. Folder par tap karne par andar ke video/PDF aayenge. Folder delete karne par uske lesson "General" folder me chale jayenge — lesson delete nahi honge.</p>
+  ${folders.length?folders.map((f,fi)=>`<div class="mini-row">
+    <span style="font-size:22px">📁</span>
+    <span class="grow"><b>${esc(f.name)}</b><small>${f.videos} video • ${f.pdfs} PDF • kul ${f.items.length} lesson</small></span>
+    ${fi>0?`<button class="btn btn-ghost btn-sm" onclick="moveFolder('${cid}',${fi},-1)" title="Upar karo">⬆️</button>`:""}
+    ${fi<folders.length-1?`<button class="btn btn-ghost btn-sm" onclick="moveFolder('${cid}',${fi},1)" title="Neeche karo">⬇️</button>`:""}
+    ${f.name!==GENERAL_FOLDER?`<button class="btn btn-ghost btn-sm" onclick="folderNameForm('${cid}','${esc(f.name).replace(/'/g,"\\'")}')" title="Naam badlo">✏️</button>
+    <button class="btn btn-danger btn-sm" onclick="delFolder('${cid}','${esc(f.name).replace(/'/g,"\\'")}')" title="Folder hatao">🗑️</button>`:""}
+  </div>`).join(""):'<p class="meta">Abhi koi folder nahi hai.</p>'}
+  <button class="btn btn-mint mt" onclick="folderNameForm('${cid}')">➕ Naya Folder Banao</button>
+  <button class="btn btn-ghost mt" onclick="lessonsManager('${cid}')">📑 Lessons Dekho</button>`);
 }
-function saveMock(cid){
+function folderNameForm(cid,oldName){
+  openModal(`<h3>${oldName?"✏️ Folder ka Naam Badlo":"➕ Naya Folder Banao"}</h3>
+  <label>📁 Folder ka Naam</label>
+  <input id="fdName" value="${esc(oldName||"")}" placeholder="Jaise: Urdu — Chapter 1">
+  <button class="btn btn-primary mt" onclick="saveFolderName('${cid}','${oldName?esc(oldName).replace(/'/g,"\\'"):""}')">💾 ${oldName?"Naam Badal Do":"Folder Banao"}</button>
+  <button class="btn btn-ghost mt" onclick="foldersManager('${cid}')">↩️ Folders List par Wapas</button>`);
+  setTimeout(()=>{const el=$("#fdName");if(el)el.focus();},60);
+}
+function saveFolderName(cid,oldName){
+  const c=courseById(cid);
+  const name=$("#fdName").value.trim();
+  if(name.length<2)return toast("Folder ka naam likho");
+  if(name===GENERAL_FOLDER)return toast('"General" naam pehle se hai — doosra naam rakho');
+  const existing=courseFolders(c).map(f=>f.name);
+  if(existing.includes(name)&&name!==oldName)return toast("Is naam ka folder pehle se hai");
+  c.meta=c.meta||{};c.meta.folders=c.meta.folders||[];
+  if(oldName){
+    c.meta.folders=c.meta.folders.map(f=>{
+      const n=typeof f==="string"?f:f.name;
+      return n===oldName?{id:(f&&f.id)||uid(),name}:f;});
+    if(!c.meta.folders.some(f=>(typeof f==="string"?f:f.name)===name))
+      c.meta.folders.push({id:uid(),name});
+    (c.lessons||[]).forEach(l=>{if(((l.chapter||"").trim())===oldName)l.chapter=name;});
+    toast(`📁 Folder ka naam badal gaya: "${name}"`);
+  }else{
+    ensureFolder(c,name);
+    toast(`📁 Naya folder ban gaya: "${name}" — ab isme lesson dalo`);
+  }
+  saveDB();pushCourse(c);foldersManager(cid);
+}
+function delFolder(cid,name){
+  const c=courseById(cid);
+  const count=(c.lessons||[]).filter(l=>((l.chapter||"").trim())===name).length;
+  if(!confirm(`"${name}" folder hata dein?${count?` Uske ${count} lesson "General" folder me chale jayenge — delete nahi honge.`:""}`))return;
+  c.meta=c.meta||{};
+  c.meta.folders=(c.meta.folders||[]).filter(f=>(typeof f==="string"?f:f.name)!==name);
+  (c.lessons||[]).forEach(l=>{if(((l.chapter||"").trim())===name)l.chapter="";});
+  saveDB();pushCourse(c);
+  toast("🗑️ Folder hat gaya — lesson General me chale gaye");foldersManager(cid);
+}
+function moveFolder(cid,fi,dir){
+  const c=courseById(cid);
+  const names=courseFolders(c).map(f=>f.name);
+  const j=fi+dir;
+  if(j<0||j>=names.length)return;
+  [names[fi],names[j]]=[names[j],names[fi]];
+  c.meta=c.meta||{};
+  c.meta.folders=names.filter(n=>n!==GENERAL_FOLDER).map(n=>{
+    const old=(c.meta.folders||[]).find(f=>(typeof f==="string"?f:f.name)===n);
+    return old&&typeof old==="object"?old:{id:uid(),name:n};});
+  saveDB();pushCourse(c);foldersManager(cid);
+}
+// ---------- LESSON EDIT (admin) ----------
+function lessonEditForm(cid,i){
+  const c=courseById(cid),l=c.lessons[i];
+  const folderNames=courseFolders(c).map(f=>f.name).filter(n=>n!==GENERAL_FOLDER);
+  const cur=(l.chapter||"").trim();
+  openModal(`<h3>✏️ Lesson Edit Karo</h3>
+  <label>Lesson ka Naam</label><input id="leTitle" value="${esc(l.t)}">
+  <label>📁 Folder (lesson ko doosre folder me bhej sakte ho)</label>
+  <select id="leFolder">
+    <option value="" ${!cur?"selected":""}>📁 General (bina folder)</option>
+    ${folderNames.map(n=>`<option value="${esc(n)}" ${cur===n?"selected":""}>📁 ${esc(n)}</option>`).join("")}
+  </select>
+  <label>Ya Naya Folder Banao (naam likho)</label>
+  <input id="leNewFolder" placeholder="Jaise: Chapter 2 — Agla Hissa">
+  ${l.kind==="video"||l.video?`<label>▶️ YouTube Video Link (badalna ho to)</label>
+  <input id="leYtUrl" value="${l.video?`https://youtube.com/watch?v=${esc(l.video)}`:""}" placeholder="https://youtube.com/watch?v=...">`:""}
+  ${l.kind==="pdf-url"?`<label>🔗 PDF ka Link</label><input id="lePdfUrl" value="${esc(l.pdfUrl||"")}">`:""}
+  <div id="leClassPdf">
+    <label>📄 Is Class ka PDF Notes (video ke neeche dikhega)</label>
+    ${l.classPdfUrl?`<p class="meta">✅ Abhi PDF laga hai: <b>${esc(l.classPdfName||"Class Notes.pdf")}</b></p>
+    <label class="check-row"><input type="checkbox" id="leRemovePdf"> 🗑️ Ye PDF hata do</label>`:'<p class="meta">Abhi is class ka PDF nahi laga hai.</p>'}
+    <input type="file" id="leClassPdfFile" accept="application/pdf,.pdf">
+    <label>Ya Class PDF ka Link (URL)</label>
+    <input id="leClassPdfUrl" placeholder="https://.../class-notes.pdf">
+  </div>
+  <label class="check-row" style="margin-top:12px"><input type="checkbox" id="leDemo" ${l.demo?"checked":""}> 🎬 Ye DEMO lesson hai (bina enroll kiye chalega)</label>
+  <label>Notes (chaaho to)</label><textarea id="leNotes" rows="3">${esc(l.notes||"")}</textarea>
+  <button class="btn btn-primary mt" id="leSave">💾 Badlav Save Karo</button>
+  <button class="btn btn-ghost mt" onclick="lessonsManager('${cid}')">↩️ Lessons List par Wapas</button>`);
+  $("#leSave").onclick=()=>saveLessonEdit(cid,i);
+}
+async function saveLessonEdit(cid,i){
+  const c=courseById(cid),l=c.lessons[i];
+  const btn=$("#leSave");
+  const title=$("#leTitle").value.trim();
+  if(title.length<2)return toast("Lesson ka naam likho");
+  const folder=$("#leNewFolder").value.trim()||$("#leFolder").value.trim();
+  try{
+    if($("#leYtUrl")){
+      const u=$("#leYtUrl").value.trim();
+      if(u){
+        const yt=parseYt(u);
+        if(!yt.video)return toast("Sahi single video link dalo");
+        l.video=yt.video;l.kind="video";delete l.playlist;
+      }
+    }
+    if($("#lePdfUrl")){
+      const u=$("#lePdfUrl").value.trim();
+      if(!/^https?:\/\//.test(u))return toast("Sahi PDF link dalo (https:// se shuru ho)");
+      l.pdfUrl=u;
+    }
+    // Class PDF: hatana / naya upload / link
+    const removeEl=$("#leRemovePdf");
+    if(removeEl&&removeEl.checked&&l.classPdfUrl){
+      deleteFromStorage([l.classPdfUrl]);
+      delete l.classPdfUrl;delete l.classPdfName;
+    }
+    btn.disabled=true;
+    const fileEl=$("#leClassPdfFile"),urlEl=$("#leClassPdfUrl");
+    const f=fileEl&&fileEl.files?fileEl.files[0]:null;
+    const u=urlEl?urlEl.value.trim():"";
+    if(f){
+      if(f.size>SB_MAX_FILE)throw new Error("Class PDF 50 MB se badi hai — chhoti PDF upload karo");
+      const url=await uploadToStorage(f,"pdfs",pct=>{
+        btn.textContent="⏳ Class PDF upload ho raha hai... "+pct+"%";});
+      if(l.classPdfUrl)deleteFromStorage([l.classPdfUrl]);
+      l.classPdfUrl=url;l.classPdfName=f.name;
+    }else if(u){
+      if(!/^https?:\/\//.test(u))throw new Error("Class PDF ka sahi link dalo (https:// se shuru ho)");
+      l.classPdfUrl=u;l.classPdfName="Class Notes.pdf";
+    }
+  }catch(e){
+    btn.disabled=false;btn.textContent="💾 Badlav Save Karo";
+    return toast("⚠️ "+(e.message||"Save nahi ho paya — dobara try karo"));
+  }
+  l.t=title;l.chapter=folder;l.demo=$("#leDemo").checked;l.notes=$("#leNotes").value.trim();
+  ensureFolder(c,folder);
+  saveDB();pushCourse(c);
+  toast("💾 Lesson update ho gaya — sab students ko dikhega");
+  lessonsManager(cid);
+}
+function mockForm(cid,idx){
+  const c=courseById(cid);
+  const m=(idx!==undefined&&idx!==null&&idx!=="")?c.lessons[idx]:null;
+  openModal(`<h3>${m?"✏️ Mock Test Edit Karo":"➕ Mock Test Banao"}</h3>
+  <label>Mock Test ka Naam</label><input id="mfTitle" value="${esc(m?m.t:"")}" placeholder="Jaise: Mock Test 1 — Poora Syllabus">
+  <div class="flex"><div><label>⏱️ Samay (minute)</label><input id="mfTime" type="number" value="${m?(m.timeMin||30):30}" min="1" max="300"></div>
+  <div><label>Negative Marking</label><select id="mfNeg">
+    ${[0,0.25,0.5,1].map(v=>`<option value="${v}" ${m&&(m.negative||0)===v?"selected":""}>${v?"-"+v+" har galat par":"Nahi hai"}</option>`).join("")}
+  </select></div></div>
+  <label class="check-row" style="margin-top:12px"><input type="checkbox" id="mfDemo" ${m&&m.demo?"checked":""}> 🎬 Ye DEMO mock hai (bina enroll kiye chalega)</label>
+  <button class="btn btn-primary mt" onclick="saveMock('${cid}','${m?idx:""}')">💾 ${m?"Badlav Save Karo":"Mock Test Banao — Phir Sawal Jodo"}</button>
+  ${m?`<button class="btn btn-ghost mt" onclick="mocksManager('${cid}')">↩️ Mocks List par Wapas</button>`:""}`);
+}
+function saveMock(cid,idx){
   const t=$("#mfTitle").value.trim();if(t.length<2)return toast("Mock test ka naam likho");
   const c=courseById(cid);
-  c.lessons.push({t,kind:"mock",timeMin:Math.max(1,+$("#mfTime").value||30),
-    negative:+$("#mfNeg").value||0,demo:$("#mfDemo").checked,questions:[]});
+  const data={t,kind:"mock",timeMin:Math.max(1,+$("#mfTime").value||30),
+    negative:+$("#mfNeg").value||0,demo:$("#mfDemo").checked};
+  if(idx!==""&&idx!==undefined&&idx!==null){
+    Object.assign(c.lessons[idx],data);
+    saveDB();pushCourse(c);toast("💾 Mock test update ho gaya");mocksManager(cid);return;
+  }
+  c.lessons.push({...data,questions:[]});
   saveDB();pushCourse(c);
   toast("💾 Mock test ban gaya — ab sawal jodo");
   mockQForm(cid,c.lessons.length-1);
@@ -2207,11 +2766,20 @@ function mocksManager(cid){
   openModal(`<h3>📝 Mock Tests — ${esc(c.title)}</h3>
   ${c.lessons.length?c.lessons.map((m,i)=>`<div class="mini-row">
     <span class="grow"><b>${i+1}. ${esc(m.t)}</b><small>${(m.questions||[]).length} sawal • ⏱️ ${m.timeMin||30} min${m.negative?` • Negative -${m.negative}`:""}${m.demo?" • 🎬 DEMO":""}</small></span>
-    <button class="btn btn-ghost btn-sm" onclick="mockQForm('${cid}',${i})">➕ Sawal</button>
+    ${i>0?`<button class="btn btn-ghost btn-sm" onclick="moveMock('${cid}',${i},-1)">⬆️</button>`:""}
+    ${i<c.lessons.length-1?`<button class="btn btn-ghost btn-sm" onclick="moveMock('${cid}',${i},1)">⬇️</button>`:""}
+    <button class="btn btn-ghost btn-sm" onclick="mockForm('${cid}',${i})" title="Edit karo">✏️</button>
+    <button class="btn btn-ghost btn-sm" onclick="mockQForm('${cid}',${i})">📝 Sawal (${(m.questions||[]).length})</button>
     <button class="btn btn-ghost btn-sm" onclick="toggleMockDemo('${cid}',${i})">${m.demo?"Demo Hatao":"🎬 Demo"}</button>
     <button class="btn btn-danger btn-sm" onclick="delMock('${cid}',${i})">🗑️</button></div>`).join("")
   :'<p class="meta">Abhi koi mock test nahi hai.</p>'}
   <button class="btn btn-mint mt" onclick="mockForm('${cid}')">➕ Naya Mock Test</button>`);
+}
+function moveMock(cid,i,dir){
+  const c=courseById(cid),j=i+dir;
+  if(j<0||j>=c.lessons.length)return;
+  [c.lessons[i],c.lessons[j]]=[c.lessons[j],c.lessons[i]];
+  saveDB();pushCourse(c);mocksManager(cid);
 }
 function toggleMockDemo(cid,i){
   const c=courseById(cid);c.lessons[i].demo=!c.lessons[i].demo;
@@ -2230,42 +2798,76 @@ function questionFieldsHtml(prefix){
   <label>Jawab ki Samjhaish / Explanation (chaaho to)</label>
   <textarea id="${prefix}Exp" rows="2" placeholder="Jaise: Kyunki..."></textarea>`;
 }
+function fillQuestion(prefix,q){
+  if(!q)return;
+  $("#"+prefix+"Q").value=q.q||"";
+  [0,1,2,3].forEach(i=>{$("#"+prefix+"O"+i).value=(q.options||[])[i]||"";});
+  $("#"+prefix+"A").value=q.answer||0;
+  $("#"+prefix+"Exp").value=q.exp||"";
+}
 function readQuestion(prefix){
   const q=$("#"+prefix+"Q").value.trim(),opts=[0,1,2,3].map(i=>$("#"+prefix+"O"+i).value.trim());
   if(q.length<3||opts.some(o=>!o))return null;
   return{q,options:opts,answer:+$("#"+prefix+"A").value,exp:$("#"+prefix+"Exp").value.trim()};
 }
-function mockQForm(cid,idx){
+function mockQForm(cid,idx,editQi){
   const c=courseById(cid),m=c.lessons[idx];
-  openModal(`<h3>📝 Sawal Jodo — ${esc(m.t)}</h3>
-  <p class="meta">Abhi ${(m.questions||[]).length} sawal hain. Naya sawal jodo:</p>
+  m.questions=m.questions||[];
+  const editing=(editQi!==undefined&&editQi!==null&&editQi!=="")?m.questions[editQi]:null;
+  openModal(`<h3>📝 Sawal — ${esc(m.t)}</h3>
+  <p class="meta">Kul ${m.questions.length} sawal hain. ✏️ se sawal badlo, 🗑️ se hatao.</p>
+  ${m.questions.map((q,i)=>`<div class="mini-row"><span class="grow"><b>${i+1}. ${esc(q.q)}</b><small>Sahi: ${"ABCD"[q.answer]}. ${esc(q.options[q.answer])}</small></span>
+    <button class="btn btn-ghost btn-sm" onclick="mockQForm('${cid}',${idx},${i})" title="Sawal edit karo">✏️</button>
+    <button class="btn btn-danger btn-sm" onclick="delMockQ('${cid}',${idx},${i})">🗑️</button></div>`).join("")}
+  <div class="sec-head"><h3>${editing?"✏️ Sawal Edit Karo":"➕ Naya Sawal Jodo"}</h3></div>
   ${questionFieldsHtml("mq")}
-  <button class="btn btn-primary mt" onclick="saveMockQ('${cid}',${idx})">💾 Sawal Add Karo</button>
+  <button class="btn btn-primary mt" onclick="saveMockQ('${cid}',${idx},'${editing?editQi:""}')">💾 ${editing?"Badlav Save Karo":"Sawal Add Karo"}</button>
+  ${editing?`<button class="btn btn-ghost mt" onclick="mockQForm('${cid}',${idx})">↩️ Naya Sawal Jodne par Wapas</button>`:""}
   <button class="btn btn-ghost mt" onclick="mocksManager('${cid}')">✔️ Ho Gaya — Mocks List</button>`);
+  if(editing)fillQuestion("mq",editing);
 }
-function saveMockQ(cid,idx){
+function saveMockQ(cid,idx,editQi){
   const q=readQuestion("mq");
   if(!q)return toast("Sawal aur chaaro option likho");
   const c=courseById(cid);
   c.lessons[idx].questions=c.lessons[idx].questions||[];
+  if(editQi!==""&&editQi!==undefined&&editQi!==null){
+    c.lessons[idx].questions[editQi]=q;
+    saveDB();pushCourse(c);toast("💾 Sawal update ho gaya");mockQForm(cid,idx);return;
+  }
   c.lessons[idx].questions.push(q);
   saveDB();pushCourse(c);
   toast("💾 Sawal add ho gaya ("+c.lessons[idx].questions.length+" sawal)");
   mockQForm(cid,idx);
 }
-// ---------- Daily practice (admin) ----------
-function dailyQForm(key){
-  openModal(`<h3>🔥 Daily Sawal — ${key}</h3>
-  <p class="meta">Is date par abhi ${dailyQuestions(key).length} sawal hain.</p>
-  ${questionFieldsHtml("dq")}
-  <button class="btn btn-primary mt" onclick="saveDailyQ('${key}')">💾 Sawal Add Karo</button>
-  <button class="btn btn-ghost mt" onclick="closeModal();adminDailyDate='${key}';renderAdmin()">✔️ Ho Gaya</button>`);
+function delMockQ(cid,idx,qi){
+  const c=courseById(cid);
+  if(!confirm("Ye sawal delete kar dein?"))return;
+  c.lessons[idx].questions.splice(qi,1);
+  saveDB();pushCourse(c);toast("🗑️ Sawal delete ho gaya");mockQForm(cid,idx);
 }
-function saveDailyQ(key){
+// ---------- Daily practice (admin) ----------
+function dailyQForm(key,editI){
+  const qs=dailyQuestions(key);
+  const editing=(editI!==undefined&&editI!==null&&editI!=="")?qs[editI]:null;
+  openModal(`<h3>🔥 Daily Sawal — ${key}</h3>
+  <p class="meta">${editing?"Sawal edit karo:":`Is date par abhi ${qs.length} sawal hain. Naya sawal jodo:`}</p>
+  ${questionFieldsHtml("dq")}
+  <button class="btn btn-primary mt" onclick="saveDailyQ('${key}','${editing?editI:""}')">💾 ${editing?"Badlav Save Karo":"Sawal Add Karo"}</button>
+  <button class="btn btn-ghost mt" onclick="closeModal();adminDailyDate='${key}';renderAdmin()">✔️ Ho Gaya</button>`);
+  if(editing)fillQuestion("dq",editing);
+}
+function saveDailyQ(key,editI){
   const q=readQuestion("dq");
   if(!q)return toast("Sawal aur chaaro option likho");
   DB.settings.daily=DB.settings.daily||{};
   DB.settings.daily[key]=DB.settings.daily[key]||[];
+  if(editI!==""&&editI!==undefined&&editI!==null){
+    DB.settings.daily[key][editI]=q;
+    saveDB();pushSettingKey("daily",JSON.stringify(DB.settings.daily));
+    toast("💾 Daily sawal update ho gaya");
+    closeModal();adminDailyDate=key;renderAdmin();return;
+  }
   DB.settings.daily[key].push(q);
   saveDB();pushSettingKey("daily",JSON.stringify(DB.settings.daily));
   toast("💾 Daily sawal add ho gaya ("+DB.settings.daily[key].length+" sawal)");
@@ -2296,26 +2898,49 @@ function delBanner(i){
   saveDB();pushSettings();pushSettingKey("banners",JSON.stringify(list));
   toast("🗑️ Banner hat gaya");bannersManager();
 }
-function categoriesManager(){
+function categoriesManager(editI){
   const cats=categories().slice(1);
+  const editing=(editI!==undefined&&editI!==null&&editI!=="")?cats[editI]:null;
   openModal(`<h3>🗂️ Categories</h3>
-  <p class="meta">Home par gol ghare me ye categories dikhengi. Course inhi me se chuna jata hai.</p>
+  <p class="meta">Home par gol ghare me ye categories dikhengi. Course inhi me se chuna jata hai. ✏️ se naam/emoji badlo, ⬆️⬇️ se kram badlo.</p>
   ${cats.map((c,i)=>`<div class="mini-row"><span style="font-size:22px">${c.emoji}</span>
-    <span class="grow"><b>${esc(c.name)}</b></span>
+    <span class="grow"><b>${esc(c.name)}</b><small>${DB.courses.filter(x=>x.cat===c.name).length} course</small></span>
+    ${i>0?`<button class="btn btn-ghost btn-sm" onclick="moveCategory(${i},-1)">⬆️</button>`:""}
+    ${i<cats.length-1?`<button class="btn btn-ghost btn-sm" onclick="moveCategory(${i},1)">⬇️</button>`:""}
+    <button class="btn btn-ghost btn-sm" onclick="categoriesManager(${i})" title="Edit karo">✏️</button>
     <button class="btn btn-danger btn-sm" onclick="delCategory(${i})">🗑️</button></div>`).join("")}
-  <label>Nayi Category ka Naam</label><input id="catName" placeholder="Jaise: BPSC TRE">
-  <label>Emoji</label><input id="catEmoji" maxlength="4" placeholder="👨‍🏫">
-  <button class="btn btn-primary mt" onclick="saveCategory()">💾 Category Jodo</button>`);
+  <label>${editing?"Category ka Naya Naam":"Nayi Category ka Naam"}</label>
+  <input id="catName" value="${esc(editing?editing.name:"")}" placeholder="Jaise: BPSC TRE">
+  <label>Emoji</label><input id="catEmoji" maxlength="4" value="${esc(editing?editing.emoji:"")}" placeholder="👨‍🏫">
+  <button class="btn btn-primary mt" onclick="saveCategory('${editing?editI:""}')">💾 ${editing?"Badlav Save Karo":"Category Jodo"}</button>
+  ${editing?`<button class="btn btn-ghost mt" onclick="categoriesManager()">↩️ Nayi Category Jodne par Wapas</button>`:""}`);
 }
-function saveCategory(){
+function saveCategory(editI){
   const name=$("#catName").value.trim(),emoji=$("#catEmoji").value.trim()||"📚";
   if(name.length<2)return toast("Category ka naam likho");
   const cats=categories().slice(1);
-  if(cats.some(c=>c.name.toLowerCase()===name.toLowerCase()))return toast("Ye category pehle se hai");
-  cats.push({name,emoji});
+  const dup=cats.some((c,i)=>c.name.toLowerCase()===name.toLowerCase()&&String(i)!==String(editI));
+  if(dup)return toast("Ye category pehle se hai");
+  if(editI!==""&&editI!==undefined&&editI!==null){
+    const old=cats[editI].name;
+    cats[editI]={name,emoji};
+    if(old!==name)DB.courses.forEach(c=>{if(c.cat===old){c.cat=name;pushCourse(c);}});
+    toast("🗂️ Category update ho gayi: "+name);
+  }else{
+    cats.push({name,emoji});
+    toast("🗂️ Category jud gayi: "+name);
+  }
   DB.settings.categories=cats;
   saveDB();pushSettingKey("categories",JSON.stringify(cats));
-  toast("🗂️ Category jud gayi: "+name);categoriesManager();
+  categoriesManager();
+}
+function moveCategory(i,dir){
+  const cats=categories().slice(1),j=i+dir;
+  if(j<0||j>=cats.length)return;
+  [cats[i],cats[j]]=[cats[j],cats[i]];
+  DB.settings.categories=cats;
+  saveDB();pushSettingKey("categories",JSON.stringify(cats));
+  categoriesManager();
 }
 function delCategory(i){
   const cats=categories().slice(1);
@@ -2330,6 +2955,7 @@ function quizForm(cid){
   openModal(`<h3>📝 Quiz — ${esc(c.title)}</h3>
   <p class="meta">Abhi ${c.quiz.length} sawal hain. Naya sawal jodo:</p>
   ${c.quiz.map((q,i)=>`<div class="mini-row"><span class="grow"><b>${i+1}. ${esc(q.q)}</b><small>Sahi: ${"ABCD"[q.answer]}. ${esc(q.options[q.answer])}</small></span>
+    <button class="btn btn-ghost btn-sm" onclick="quizQEditForm('${cid}',${i})" title="Sawal edit karo">✏️</button>
     <button class="btn btn-danger btn-sm" onclick="delQuizQ('${cid}',${i})">🗑️</button></div>`).join("")}
   <label>Sawal</label><input id="qfQ" placeholder="Sawal likho">
   ${[0,1,2,3].map(i=>`<label>Option ${"ABCD"[i]}</label><input id="qfO${i}" placeholder="Option ${"ABCD"[i]}">`).join("")}
@@ -2345,6 +2971,20 @@ function saveQuiz(cid){
   c.quiz.push({q,options:opts,answer:+$("#qfA").value,exp:$("#qfExp").value.trim()});
   saveDB();pushCourse(c);toast("💾 Sawal add ho gaya ("+c.quiz.length+" sawal)");quizForm(cid);
 }
+function quizQEditForm(cid,i){
+  const c=courseById(cid),q=c.quiz[i];
+  openModal(`<h3>✏️ Quiz Sawal Edit Karo</h3>
+  ${questionFieldsHtml("qe")}
+  <button class="btn btn-primary mt" onclick="saveQuizQEdit('${cid}',${i})">💾 Badlav Save Karo</button>
+  <button class="btn btn-ghost mt" onclick="quizForm('${cid}')">↩️ Quiz List par Wapas</button>`);
+  fillQuestion("qe",q);
+}
+function saveQuizQEdit(cid,i){
+  const q=readQuestion("qe");
+  if(!q)return toast("Sawal aur chaaro option likho");
+  const c=courseById(cid);c.quiz[i]=q;
+  saveDB();pushCourse(c);toast("💾 Sawal update ho gaya");quizForm(cid);
+}
 function delQuizQ(cid,i){
   const c=courseById(cid);
   if(!confirm("Ye sawal delete kar dein?"))return;
@@ -2352,32 +2992,58 @@ function delQuizQ(cid,i){
   toast("🗑️ Sawal delete ho gaya");quizForm(cid);
 }
 function delCoupon(code){
+  if(!confirm(`"${code}" coupon delete kar dein?`))return;
   DB.coupons=DB.coupons.filter(x=>x.code!==code);saveDB();
   sbWrite("DELETE","/rest/v1/tc_coupons?code=eq."+encodeURIComponent(code));
+  toast("🗑️ Coupon delete ho gaya");couponForm();
+}
+function toggleCoupon(code){
+  const cp=DB.coupons.find(x=>x.code===code);if(!cp)return;
+  cp.active=cp.active===false?true:false;
+  saveDB();pushCoupon(cp);
+  toast(cp.active?"✅ Coupon chalu ho gaya: "+code:"⏸️ Coupon band ho gaya: "+code);
   couponForm();
 }
-function couponForm(){
+function couponForm(editCode){
+  const editing=editCode?DB.coupons.find(x=>x.code===editCode):null;
   openModal(`<h3>🎟️ Coupon Codes</h3>
   ${DB.coupons.map(c=>`<div class="row-card"><b>${esc(c.code)}</b> — ${c.off}% chhoot
-    <button class="btn btn-danger btn-sm" style="float:right" onclick="delCoupon('${esc(c.code)}')">🗑️</button></div>`).join("")||'<p class="meta">Abhi koi coupon nahi hai.</p>'}
-  <label>Naya Coupon Code</label><input id="cpNew" placeholder="Jaise: TALEEM50" style="text-transform:uppercase">
-  <label>Chhoot %</label><input id="cpOff" type="number" value="50" min="1" max="100">
-  <button class="btn btn-primary mt" onclick="saveCoupon()">💾 Coupon Banao</button>`);
+    ${c.active===false?'<span class="pill no">Band hai</span>':'<span class="pill ok">Chalu hai</span>'}
+    <div class="flex mt">
+      <button class="btn btn-ghost btn-sm" onclick="couponForm('${esc(c.code)}')">✏️ Edit</button>
+      <button class="btn btn-ghost btn-sm" onclick="toggleCoupon('${esc(c.code)}')">${c.active===false?"▶️ Chalu Karo":"⏸️ Band Karo"}</button>
+      <button class="btn btn-danger btn-sm" onclick="delCoupon('${esc(c.code)}')">🗑️</button>
+    </div></div>`).join("")||'<p class="meta">Abhi koi coupon nahi hai.</p>'}
+  <label>${editing?"Coupon Code (badla nahi jayega)":"Naya Coupon Code"}</label>
+  <input id="cpNew" value="${esc(editing?editing.code:"")}" ${editing?"disabled":""} placeholder="Jaise: TALEEM50" style="text-transform:uppercase">
+  <label>Chhoot %</label><input id="cpOff" type="number" value="${editing?editing.off:50}" min="1" max="100">
+  <button class="btn btn-primary mt" onclick="saveCoupon('${editing?esc(editing.code):""}')">💾 ${editing?"Badlav Save Karo":"Coupon Banao"}</button>
+  ${editing?`<button class="btn btn-ghost mt" onclick="couponForm()">↩️ Naya Coupon Banane par Wapas</button>`:""}`);
 }
-function saveCoupon(){
-  const code=$("#cpNew").value.trim().toUpperCase(),off=Math.min(100,+$("#cpOff").value||0);
+function saveCoupon(editCode){
+  const off=Math.min(100,+$("#cpOff").value||0);
+  if(editCode){
+    const cp=DB.coupons.find(x=>x.code===editCode);
+    if(!cp||!off)return toast("Chhoot sahi likho");
+    cp.off=off;saveDB();pushCoupon(cp);
+    toast("🎟️ Coupon update ho gaya: "+editCode+" ("+off+"% chhoot)");couponForm();return;
+  }
+  const code=$("#cpNew").value.trim().toUpperCase();
   if(code.length<3||!off)return toast("Code aur chhoot sahi likho");
   if(DB.coupons.find(c=>c.code===code))return toast("Ye code pehle se hai");
   const cp={code,off,active:true};DB.coupons.push(cp);saveDB();pushCoupon(cp);toast("🎟️ Coupon ban gaya: "+code);couponForm();
 }
-function announceForm(){
-  openModal(`<h3>📢 Announcement Bhejo</h3>
+function announceForm(editId){
+  const editing=editId?DB.announcements.find(a=>a.id===editId):null;
+  openModal(`<h3>📢 ${editing?"Announcement Edit Karo":"Announcement Bhejo"}</h3>
   ${DB.announcements.length?`<p class="meta">Abhi ke announcements:</p>
   ${DB.announcements.map(a=>`<div class="mini-row"><span class="grow"><b>${esc(a.title)}</b><small>${esc(a.body)}</small></span>
+    <button class="btn btn-ghost btn-sm" onclick="announceForm('${a.id}')" title="Edit karo">✏️</button>
     <button class="btn btn-danger btn-sm" onclick="delAnnounce('${a.id}')">🗑️</button></div>`).join("")}`:""}
-  <label>Title</label><input id="anTitle" placeholder="Jaise: Naya course aa gaya!">
-  <label>Message</label><textarea id="anBody" rows="3" placeholder="Students ke liye sandesh..."></textarea>
-  <button class="btn btn-primary mt" onclick="saveAnnounce()">📢 Bhejo</button>`);
+  <label>Title</label><input id="anTitle" value="${esc(editing?editing.title:"")}" placeholder="Jaise: Naya course aa gaya!">
+  <label>Message</label><textarea id="anBody" rows="3" placeholder="Students ke liye sandesh...">${esc(editing?editing.body:"")}</textarea>
+  <button class="btn btn-primary mt" onclick="saveAnnounce('${editing?editing.id:""}')">${editing?"💾 Badlav Save Karo":"📢 Bhejo"}</button>
+  ${editing?`<button class="btn btn-ghost mt" onclick="announceForm()">↩️ Naya Announcement par Wapas</button>`:""}`);
 }
 function delAnnounce(id){
   if(!confirm("Ye announcement hata dein?"))return;
@@ -2385,9 +3051,14 @@ function delAnnounce(id){
   sbWrite("DELETE","/rest/v1/tc_announcements?id=eq."+encodeURIComponent(id));
   toast("🗑️ Announcement hat gaya");announceForm();
 }
-function saveAnnounce(){
+function saveAnnounce(editId){
   const t=$("#anTitle").value.trim(),b=$("#anBody").value.trim();
   if(t.length<2)return toast("Title likho");
+  if(editId){
+    const ann=DB.announcements.find(a=>a.id===editId);
+    if(ann){ann.title=t;ann.body=b;saveDB();pushAnnouncement(ann);}
+    toast("💾 Announcement update ho gaya");announceForm();return;
+  }
   const ann={id:uid(),title:t,body:b,at:Date.now()};
   DB.announcements.unshift(ann);
   saveDB();pushAnnouncement(ann);closeModal();toast("📢 Announcement bhej diya — sab students ko dikhega");renderAdmin();
