@@ -9,8 +9,13 @@ const inr=n=>"₹"+Number(n||0).toLocaleString("en-IN");
 const DB_KEY="taleem_classes_db_v1";
 let DB=null;
 const BANNER_DEFAULT={title:"🎓 Taleem Classes me\nSwagat hai!",
-  subtitle:"Apne course yahan add karein — Admin Panel se course aur ye banner dono customize karein.",
+  subtitle:"Ghar baithe padhai — video lessons, notes aur test, sab ek hi app me.",
   button:"Courses Dekho ›",preset:"indigo",color:"",image:""};
+// Purana default subtitle (v1.0/v1.1) saved ho to naya wala dikhao —
+// sirf dikhawa badla hai, saved data ko haath nahi lagaya.
+const BANNER_OLD_SUB="Apne course yahan add karein — Admin Panel se course aur ye banner dono customize karein.";
+function effectiveBanner(){const b={...BANNER_DEFAULT,...(DB.settings.banner||{})};
+  if(b.subtitle===BANNER_OLD_SUB)b.subtitle=BANNER_DEFAULT.subtitle;return b;}
 const BANNER_PRESETS={
   indigo:{name:"Indigo + Mint",css:"linear-gradient(120deg,#141d5c,#2b3a9e 55%,#0da888)"},
   maroon:{name:"Maroon + Gold",css:"linear-gradient(120deg,#4a0e18,#7f1d2d 55%,#b45309)"},
@@ -109,7 +114,9 @@ function progressPct(cid){
   return c.lessons.length?Math.round(done/c.lessons.length*100):0;
 }
 function badges(c){
-  let b=c.free?'<span class="badge free">FREE</span>':'<span class="badge premium">PREMIUM</span>';
+  // Salman ki demand: card ke upar "FREE" badge bilkul nahi —
+  // muft course alag "Muft Courses" section/tab me dikhte hain.
+  let b=c.free?"":'<span class="badge premium">PREMIUM</span>';
   if(c.type==="info")b+='<span class="badge jankari" style="left:auto;right:8px">ℹ️ Jankari</span>';
   return b;
 }
@@ -130,7 +137,7 @@ function courseCard(c){
     <div class="card-body"><h4>${esc(c.title)}</h4>
     <div class="src">${esc(c.src||"Taleem Classes")} • ${esc(c.cat)}</div>
     <div class="rate">★ ${c.rating||4.7}</div>
-    <div class="price-row">${c.free||fp===0?'<span class="price free-p">FREE</span>':
+    <div class="price-row">${c.free||fp===0?`<span class="price-info">📑 ${(c.lessons||[]).length} lesson${c.quiz&&c.quiz.length?" • 📝 Test":""}</span>`:
       `<span class="price">${inr(fp)}</span>${c.discount?`<span class="mrp">${inr(c.price)}</span><span class="off">${c.discount}% OFF</span>`:""}`}</div>
     </div></button>`;
 }
@@ -152,6 +159,9 @@ function bannerStyle(b){
 }
 function bannerHtml(b){
   return `<div class="ad-banner ${b.image?'has-img':''}" style="${bannerStyle(b)}">
+    <span class="bn-orb bn-orb1"></span><span class="bn-orb bn-orb2"></span><span class="bn-orb bn-orb3"></span>
+    <span class="bn-dots"></span>
+    <span class="bn-art" aria-hidden="true"><span class="bn-chip bn-chip1">📚</span><span class="bn-chip bn-chip2">✏️</span><span class="bn-chip bn-chip3">🏆</span></span>
     <h2>${esc(b.title).replace(/\n/g,"<br>")}</h2>
     ${b.subtitle?`<p>${esc(b.subtitle)}</p>`:""}
     ${b.button?`<button class="cta" onclick="tabFilter='all';showScreen('courses')">${esc(b.button)}</button>`:""}
@@ -159,14 +169,14 @@ function bannerHtml(b){
 }
 function renderHome(){
   const free=DB.courses.filter(c=>c.free), prem=DB.courses.filter(c=>!c.free);
-  const b={...BANNER_DEFAULT,...(DB.settings.banner||{})};
+  const b=effectiveBanner();
   $("#screen-home").innerHTML=`
   ${bannerHtml(b)}
   <div class="searchbar"><input id="homeSearch" placeholder="🔍 Course search karo — jaise Class 10 Science" value="${esc(searchQ)}"></div>
   <div class="chips">${TC_CATEGORIES.map(c=>`<button class="chip ${catFilter===c?'on':''}" onclick="catFilter='${c}';showScreen('courses')">${c}</button>`).join("")}</div>
   ${DB.announcements.length?`<div class="info-box">📢 <b>${esc(DB.announcements[0].title)}</b><br>${esc(DB.announcements[0].body)}</div>`:""}
   ${!DB.courses.length?`<div class="empty"><span class="big">📚</span><b style="color:var(--ink)">Abhi koi course nahi hai</b><br>Admin Panel se course add karein —<br>Profile › Admin Panel › Course › Naya Course.</div>`:""}
-  ${free.length?`<div class="sec-head"><h3>🆓 Free Courses</h3><button onclick="tabFilter='free';showScreen('courses')">Sab dekho ›</button></div>
+  ${free.length?`<div class="sec-head"><h3>🌱 Muft Courses</h3><button onclick="tabFilter='free';showScreen('courses')">Sab dekho ›</button></div>
   <div class="grid">${free.slice(0,6).map(courseCard).join("")}</div>`:""}
   ${prem.length?`<div class="sec-head"><h3>⭐ Premium Courses</h3><button onclick="tabFilter='premium';showScreen('courses')">Sab dekho ›</button></div>
   <div class="grid">${prem.slice(0,4).map(courseCard).join("")}</div>`:""}
@@ -183,7 +193,7 @@ function renderCourses(){
   <div class="searchbar" style="margin-top:0"><input id="cSearch" placeholder="🔍 Course search karo" value="${esc(searchQ)}"></div>
   <div class="tabs" style="margin-top:14px">
     <button class="${tabFilter==='all'?'on':''}" onclick="tabFilter='all';renderCourses()">Sab</button>
-    <button class="${tabFilter==='free'?'on':''}" onclick="tabFilter='free';renderCourses()">🆓 FREE</button>
+    <button class="${tabFilter==='free'?'on':''}" onclick="tabFilter='free';renderCourses()">🌱 Muft</button>
     <button class="${tabFilter==='premium'?'on':''}" onclick="tabFilter='premium';renderCourses()">⭐ Premium</button>
   </div>
   <div class="chips" style="padding-top:0">${TC_CATEGORIES.map(c=>`<button class="chip ${catFilter===c?'on':''}" onclick="catFilter='${c}';renderCourses()">${c}</button>`).join("")}</div>
@@ -201,14 +211,14 @@ function renderDetail(){
   let action="";
   if(isEnrolled(c.id))action=`<button class="btn btn-mint" onclick="startLearn('${c.id}')">▶️ Padhai Jaari Rakho (${progressPct(c.id)}% pura)</button>`;
   else if(enr&&enr.status==="pending")action=`<div class="info-box">⏳ Tumhara payment claim admin ke paas hai. Approve hote hi course khul jayega.</div>`;
-  else if(c.free||fp===0)action=`<button class="btn btn-mint" onclick="enrollFree('${c.id}')">🆓 FREE me Enroll Karo</button>`;
+  else if(c.free||fp===0)action=`<button class="btn btn-mint" onclick="enrollFree('${c.id}')">🎒 Abhi Enroll Karo</button>`;
   else action=`<button class="btn btn-primary" onclick="buyCourse('${c.id}')">🛒 Abhi Kharido — ${inr(fp)}</button>`;
   $("#screen-detail").innerHTML=`
   <div class="detail-hero" style="${thumbStyle(c)}">${badges(c)}${c.thumb?"":`<span>${c.emoji||"📚"}</span>`}</div>
   <h1 class="title">${esc(c.title)}</h1>
   <div class="meta">👨‍🏫 ${esc(c.src||"Taleem Classes")} • 📂 ${esc(c.cat)} • ★ ${c.rating||4.7}<br>
   ${c.type==="info"?"ℹ️ Ye <b>Jankari</b> course hai — video app ke andar nahi chalega, official portal ka rasta milega.":"▶️ Video app ke andar hi chalega, bahar nahi jana padega."}</div>
-  <div class="price-row" style="margin:12px 0">${c.free||fp===0?'<span class="price free-p" style="font-size:22px">FREE</span>':
+  <div class="price-row" style="margin:12px 0">${c.free||fp===0?`<span class="price-info" style="font-size:15px">📑 ${(c.lessons||[]).length} lesson${c.quiz&&c.quiz.length?` • 📝 ${c.quiz.length} sawal ka test`:""}</span>`:
     `<span class="price" style="font-size:24px">${inr(fp)}</span>${c.discount?`<span class="mrp">${inr(c.price)}</span><span class="off">${c.discount}% OFF</span>`:""}`}</div>
   ${action}
   <div class="sec-head"><h3>📖 Course me kya hai</h3></div>
@@ -694,7 +704,7 @@ function saveAnnounce(){
 }
 let bannerDraft=null;
 function bannerForm(){
-  bannerDraft={...BANNER_DEFAULT,...(DB.settings.banner||{})};
+  bannerDraft=effectiveBanner();
   openModal(`<h3>🎨 Home Banner Customize Karo</h3>
   <p class="meta">Home screen ke upar wala bada advertisement banner yahan se badlo. Neeche live preview dikh raha hai.</p>
   <div id="bannerPreview" class="mt"></div>
