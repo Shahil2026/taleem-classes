@@ -255,3 +255,29 @@ h1.title{font-size:21px;line-height:1.35;margin:16px 0 6px}
 .mini-row{display:flex;align-items:center;gap:9px;background:#fff;border-radius:12px;padding:11px 13px;margin-bottom:8px;box-shadow:0 3px 10px rgba(23,32,58,.05);font-size:14px}
 .mini-row .grow{flex:1;min-width:0}
 .mini-row small{color:var(--mut);display:block;font-size:12px;margin-top:2px}
+
+/* Login page */
+.login-hero{margin:-14px -14px 0;padding:44px 24px 30px;color:#fff;text-align:center;
+  background:linear-gradient(160deg,#141d5c,#1e2a78 55%,#0d7a68);border-radius:0 0 32px 32px;
+  position:relative;overflow:hidden;box-shadow:0 14px 34px rgba(30,42,120,.35)}
+.login-hero::after{content:'🎓';position:absolute;right:-16px;bottom:-40px;font-size:150px;opacity:.13;transform:rotate(-12deg)}
+.login-logo{width:84px;height:84px;margin:0 auto;border-radius:26px;background:rgba(255,255,255,.16);
+  border:1.5px solid rgba(255,255,255,.4);display:flex;align-items:center;justify-content:center;
+  font-size:46px;box-shadow:0 12px 28px rgba(8,12,44,.35);position:relative;z-index:1}
+.login-hero h1{font-size:29px;font-weight:800;margin-top:14px;position:relative;z-index:1}
+.login-hero p{opacity:.9;font-size:14px;margin-top:5px;position:relative;z-index:1}
+.login-card{background:#fff;border-radius:22px;padding:22px 20px;margin-top:-18px;position:relative;z-index:2;
+  box-shadow:0 14px 36px rgba(23,32,58,.14)}
+.login-card h3{font-size:19px;margin-bottom:4px}
+.google-btn{display:flex;align-items:center;justify-content:center;gap:11px;width:100%;padding:14px;
+  border-radius:14px;background:#fff;border:1.5px solid var(--line);font-weight:800;font-size:15px;
+  color:var(--ink);box-shadow:0 4px 14px rgba(23,32,58,.07)}
+.google-btn:active{transform:scale(.98)}
+.google-btn .g{font-size:20px;font-weight:900;
+  background:linear-gradient(90deg,#4285f4,#ea4335,#fbbc05,#34a853);
+  -webkit-background-clip:text;background-clip:text;color:transparent}
+.google-btn.off{opacity:.55}
+.or-row{display:flex;align-items:center;gap:12px;color:var(--mut);font-size:12.5px;font-weight:700;margin:16px 0 4px}
+.or-row::before,.or-row::after{content:'';flex:1;height:1.5px;background:var(--line)}
+.login-link{color:var(--mint2);font-weight:800;font-size:14px}
+.guest-btn{display:block;width:100%;text-align:center;padding:15px;font-weight:800;color:var(--indigo);font-size:15px}
