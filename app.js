@@ -38,7 +38,7 @@ function categories(){
 }
 const categoryNames=()=>categories().map(c=>c.name);
 const BANNER_PRESETS={
-  indigo:{name:"Indigo + Mint",css:"linear-gradient(120deg,#141d5c,#2b3a9e 55%,#0da888)"},
+  indigo:{name:"Navy + Sunehra",css:"linear-gradient(120deg,#0a1a3f,#12275a 55%,#d98e06)"},
   maroon:{name:"Maroon + Gold",css:"linear-gradient(120deg,#4a0e18,#7f1d2d 55%,#b45309)"},
   teal:{name:"Teal Green",css:"linear-gradient(120deg,#042f2e,#0f766e 55%,#14b8a6)"},
   sunset:{name:"Orange + Pink",css:"linear-gradient(120deg,#9a3412,#ea580c 50%,#db2777)"},
@@ -427,7 +427,11 @@ function showScreen(name,push=true){
   if(curScreen==="mock"&&name!=="mock")stopMockTimer();
   if(curScreen==="learn"&&name!=="learn")teardownPlayer();
   if(curScreen==="home"&&name!=="home")stopBannerAuto();
-  if(push&&curScreen!==name)navStack.push(curScreen);
+  // Neeche wale tab (Home/Courses/Tests/My Courses/Profile) par jaane se
+  // purani andar-wali history saaf ho jati hai — back dabane par student
+  // tabon ke beech nahi ghumega, seedha Home par aayega.
+  if(NAV_SCREENS.includes(name)||(name==="login"&&!push))navStack=[];
+  else if(push&&curScreen!==name)navStack.push(curScreen);
   curScreen=name;
   $$(".screen").forEach(s=>s.classList.add("hidden"));
   $("#screen-"+name).classList.remove("hidden");
@@ -442,9 +446,30 @@ function showScreen(name,push=true){
 }
 function goBack(){
   if(!$("#modal").classList.contains("hidden"))return closeModal();
-  const prev=navStack.pop()||"home";showScreen(prev,false);
+  if(navStack.length)return showScreen(navStack.pop(),false);
+  if(curScreen!=="home"&&curScreen!=="login")return showScreen("home",false);
 }
-window.addEventListener("popstate",()=>goBack());
+// Phone ka BACK button: pehle app ke ANDAR peeche jao — modal band,
+// admin tab se Dash par, video → folder → course → home.
+// Sirf Home/Login par false lautao; wahan Android shell
+// "Dobara dabao to app band hoga" dikhakar doosri baar me band karega.
+function tcHandleBack(){
+  if(!$("#modal").classList.contains("hidden")){closeModal();return true;}
+  if(document.fullscreenElement){try{document.exitFullscreen();}catch(e){}return true;}
+  if(curScreen==="admin"&&typeof adminTab!=="undefined"&&adminTab!=="dash"){
+    adminTab="dash";renderAdmin();return true;}
+  if(navStack.length){showScreen(navStack.pop(),false);return true;}
+  if(curScreen!=="home"&&curScreen!=="login"){showScreen("home",false);return true;}
+  return false;
+}
+window.tcHandleBack=tcHandleBack;
+// Browser me bhi back sahi chale: ek history entry ka jaal rakho,
+// andar ka back sambhal jaye to entry dobara daal do; Home par
+// natural back (page se bahar) hone do.
+try{history.pushState({tc:1},"");}catch(e){}
+window.addEventListener("popstate",()=>{
+  if(tcHandleBack()){try{history.pushState({tc:1},"");}catch(e){}}
+});
 
 // ---------- Helpers ----------
 const courseById=id=>DB.courses.find(c=>c.id===id);
@@ -526,14 +551,15 @@ function badges(c){
   return b;
 }
 const COURSE_THEMES={
-  indigo:"linear-gradient(135deg,#1e2a78,#12c2a0)",maroon:"linear-gradient(135deg,#7f1d2d,#b45309)",
+  indigo:"linear-gradient(135deg,#12275a,#f0a81c)",maroon:"linear-gradient(135deg,#7f1d2d,#b45309)",
   teal:"linear-gradient(135deg,#0f766e,#14b8a6)",sunset:"linear-gradient(135deg,#ea580c,#db2777)",
   royal:"linear-gradient(135deg,#1d4ed8,#38bdf8)",violet:"linear-gradient(135deg,#6d28d9,#a855f7)",
   green:"linear-gradient(135deg,#15803d,#4ade80)",dark:"linear-gradient(135deg,#111827,#92600a)"
 };
 function thumbStyle(c){
   if(c.thumb)return `background-image:linear-gradient(180deg,rgba(10,14,40,.05),rgba(10,14,40,.35)),url('${esc(c.thumb)}');background-size:cover;background-position:center`;
-  return `background:${c.color||COURSE_THEMES.indigo}`;
+  const col=c.color==="linear-gradient(135deg,#1e2a78,#12c2a0)"?COURSE_THEMES.indigo:(c.color||COURSE_THEMES.indigo);
+  return `background:${col}`;
 }
 function courseCard(c){
   const fp=finalPrice(c),sc=studentsCount(c),validity=(c.meta&&c.meta.validity)||"";
@@ -563,7 +589,7 @@ function filteredCourses(wantTests){
 
 // ---------- HOME ----------
 function bannerStyle(b){
-  if(b.image)return `background-image:linear-gradient(120deg,rgba(16,22,64,.82),rgba(13,122,104,.55)),url('${esc(b.image)}');background-size:cover;background-position:center`;
+  if(b.image)return `background-image:linear-gradient(120deg,rgba(10,26,63,.82),rgba(138,90,6,.5)),url('${esc(b.image)}');background-size:cover;background-position:center`;
   if(b.color)return `background:linear-gradient(120deg,${esc(b.color)},${esc(b.color)}cc)`;
   return `background:${(BANNER_PRESETS[b.preset]||BANNER_PRESETS.indigo).css}`;
 }
@@ -596,12 +622,11 @@ function renderHome(){
   const cont=me?DB.enrollments.filter(e=>e.mobile===me.mobile&&e.status==="approved")
     .map(e=>courseById(e.courseId)).filter(c=>c&&!isTestSeries(c)&&c.lessons.length)
     .sort((a,b)=>progressPct(b.id)-progressPct(a.id)).slice(0,3):[];
-  const lb=leaderboardData().filter(x=>x.points>0).slice(0,3);
   $("#screen-home").innerHTML=`
   <div class="greet">
     <div class="avatar">${me?"🧑‍🎓":"🎓"}</div>
     <div><h2>${greetingText()}</h2><p>${me?"Aaj ki padhai shuru karein?":"Padhai sabke liye — course chuno aur shuru karo"}</p></div>
-    ${me?`<button class="pts" onclick="showScreen('leaderboard')">⭐ ${pointsOf(me.mobile)} pts</button>`:""}
+    ${me?`<button class="pts" onclick="showScreen('profile')">⭐ ${pointsOf(me.mobile)} pts</button>`:""}
   </div>
   <div class="bn-carousel" id="bnCarousel">
     ${banners.map(b=>`<div class="bn-slide">${bannerHtml(b)}</div>`).join("")}
@@ -614,7 +639,7 @@ function renderHome(){
   <div class="sec-head"><h3>🔥 Daily Practice</h3></div>
   <button class="daily-card" onclick="showScreen('daily')">
     <h3>Roz ke Sawal${streak?`<span class="streak-pill">🔥 ${streak} din streak</span>`:""}</h3>
-    <p>${todayQ.length?`Aaj ke ${todayQ.length} sawal taiyaar hain — jawab do, points kamao aur leaderboard par upar badho!`:"Aaj ke sawal jald aayenge. Roz practice karne se exam me number pakke hote hain."}</p>
+    <p>${todayQ.length?`Aaj ke ${todayQ.length} sawal taiyaar hain — jawab do aur points kamao!`:"Aaj ke sawal jald aayenge. Roz practice karne se exam me number pakke hote hain."}</p>
     <span class="cta">${todayDone?"✅ Aaj ka ho gaya — Result dekho":todayQ.length?"Abhi Practice Karo ›":"Dekho ›"}</span>
   </button>
   ${DB.announcements.length?`<div class="info-box">📢 <b>${esc(DB.announcements[0].title)}</b><br>${esc(DB.announcements[0].body)}</div>`:""}
@@ -627,8 +652,6 @@ function renderHome(){
   <div class="hscroll">${tests.slice(0,8).map(courseCard).join("")}</div>`:""}
   ${prem.length?`<div class="sec-head"><h3>⭐ Premium Courses</h3><button onclick="setTab('premium');showScreen('courses')">Sab dekho ›</button></div>
   <div class="grid">${prem.slice(0,4).map(courseCard).join("")}</div>`:""}
-  ${lb.length?`<div class="sec-head"><h3>🏆 Leaderboard</h3><button onclick="showScreen('leaderboard')">Poori list ›</button></div>
-  ${lb.map((x,i)=>`<div class="lb-row ${me&&x.mobile===me.mobile?'me':''}"><span class="lb-rank">${["🥇","🥈","🥉"][i]}</span><b>${esc(x.name)}</b><span class="lb-pts">⭐ ${x.points} pts</span></div>`).join("")}`:""}
   ${DB.courses.some(c=>c.type==="info")?`<div class="info-box" style="margin-top:20px">ℹ️ <b>Jankari</b> label wale course sirf jankari page hain — unka video app ke andar nahi chalta, official portal ka rasta diya gaya hai. Baaki sab video app ke andar hi chalte hain.</div>`:""}`;
   $("#homeSearch").addEventListener("input",e=>{searchQ=e.target.value;});
   $("#homeSearch").addEventListener("change",()=>showScreen("courses"));
@@ -743,8 +766,8 @@ function ensureFolder(c,name){
   const names=c.meta.folders.map(f=>typeof f==="string"?f:f.name);
   if(!names.includes(name))c.meta.folders.push({id:uid(),name});
 }
-const FOLDER_COLORS=[["#2b3a9e","#0da888"],["#6d28d9","#db2777"],["#0f766e","#38bdf8"],
-  ["#b45309","#f59e0b"],["#1d4ed8","#7c3aed"],["#be123c","#f97316"],["#0369a1","#12c2a0"],["#4d7c0f","#0da888"]];
+const FOLDER_COLORS=[["#12275a","#f0a81c"],["#6d28d9","#db2777"],["#0f766e","#38bdf8"],
+  ["#b45309","#f59e0b"],["#1d4ed8","#7c3aed"],["#be123c","#f97316"],["#0369a1","#f0a81c"],["#4d7c0f","#d98e06"]];
 function folderCard(c,f,fi){
   const done=me?(DB.progress[me.mobile+":"+c.id]||[]):[];
   const doneHere=f.items.filter(([,i])=>done.includes(i)).length;
@@ -1708,7 +1731,7 @@ function renderMock(){
   <div class="sec-head"><h3>🗂️ Sawal Palette</h3></div>
   <div class="palette">${m.questions.map((_,i)=>`<button class="pal-btn ${mockState.marked[i]?'mark':mockState.answers[i]!==-1?'ans':''} ${i===mockState.i?'cur':''}" onclick="mockState.i=${i};renderMock()">${i+1}</button>`).join("")}</div>
   <div class="pal-legend">
-    <span><i style="background:var(--mint)"></i>Jawab diya</span>
+    <span><i style="background:var(--green)"></i>Jawab diya</span>
     <span><i style="background:#7c3aed"></i>Mark kiya</span>
     <span><i style="background:#fff;border:2px solid var(--line)"></i>Chhoda hua</span>
   </div>
@@ -1739,7 +1762,7 @@ function submitMock(auto){
     ${pct>=70?"Bahut badhiya! Exam ke liye taiyaar ho.":pct>=40?"Achha hai — galtiyon ko neeche dekh kar sudharo.":"Koi baat nahi — explanation padho aur dobara try karo."}
   </div>
   <div class="result-grid">
-    <div class="dstat"><b style="color:var(--mint2)">✅ ${r.correct}</b><span>Sahi</span></div>
+    <div class="dstat"><b style="color:var(--green2)">✅ ${r.correct}</b><span>Sahi</span></div>
     <div class="dstat"><b style="color:var(--red)">❌ ${r.wrong}</b><span>Galat</span></div>
     <div class="dstat"><b>⏭️ ${r.skipped}</b><span>Chhoda</span></div>
     <div class="dstat"><b>🎯 ${r.accuracy}%</b><span>Accuracy</span></div>
@@ -1903,7 +1926,7 @@ function renderProfile(){
   ${DB.settings.support?`<button class="menu-item" onclick="location.href='https://wa.me/91${esc(DB.settings.support.replace(/\D/g,'').slice(-10))}'"><span class="mi">💬</span>Madad (WhatsApp)<span class="arr">›</span></button>`:""}
   <button class="menu-item" onclick="adminGate()"><span class="mi">👨‍💼</span>Admin Panel<span class="arr">🔒 ›</span></button>
   ${me?`<button class="menu-item" onclick="authLogout()"><span class="mi">🚪</span>Logout<span class="arr">›</span></button>`:""}
-  <p class="meta" style="text-align:center;margin-top:18px">Taleem Classes v1.5</p>`;
+  <p class="meta" style="text-align:center;margin-top:18px">Taleem Classes v1.6</p>`;
 }
 function renderAnnounce(){
   $("#screen-announce").innerHTML=`<div class="sec-head" style="margin-top:2px"><h3>📢 Announcements</h3></div>`+
