@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#1e2a78">
+<title>Taleem Classes</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<!-- Splash -->
+<div id="splash">
+  <div class="splash-logo">🎓</div>
+  <div class="splash-name">Taleem Classes</div>
+  <div class="splash-tag">Padhai sabke liye</div>
+  <div class="splash-bar"><span></span></div>
+</div>
+
+<!-- App shell -->
+<div id="app" class="hidden">
+  <header id="topbar">
+    <button id="backBtn" class="icon-btn hidden" onclick="goBack()">‹</button>
+    <div class="brand"><span class="brand-logo">🎓</span><span id="brandName">Taleem Classes</span></div>
+    <button class="icon-btn" onclick="showScreen('announce')" title="Suchna">🔔<span id="bellDot" class="dot hidden"></span></button>
+  </header>
+
+  <main id="screens">
+    <section id="screen-home" class="screen"></section>
+    <section id="screen-courses" class="screen hidden"></section>
+    <section id="screen-detail" class="screen hidden"></section>
+    <section id="screen-learn" class="screen hidden"></section>
+    <section id="screen-quiz" class="screen hidden"></section>
+    <section id="screen-mycourses" class="screen hidden"></section>
+    <section id="screen-profile" class="screen hidden"></section>
+    <section id="screen-announce" class="screen hidden"></section>
+    <section id="screen-admin" class="screen hidden"></section>
+  </main>
+
+  <nav id="bottomnav">
+    <button data-nav="home" class="nav-btn active" onclick="showScreen('home')"><span class="nav-ico">🏠</span>Home</button>
+    <button data-nav="courses" class="nav-btn" onclick="showScreen('courses')"><span class="nav-ico">📚</span>Courses</button>
+    <button data-nav="mycourses" class="nav-btn" onclick="showScreen('mycourses')"><span class="nav-ico">🎒</span>My Courses</button>
+    <button data-nav="profile" class="nav-btn" onclick="showScreen('profile')"><span class="nav-ico">👤</span>Profile</button>
+  </nav>
+</div>
+
+<!-- Modal -->
+<div id="modal" class="hidden"><div id="modalCard"></div></div>
+<div id="toast" class="hidden"></div>
+
+<script src="config.js"></script>
+<script src="courses.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
