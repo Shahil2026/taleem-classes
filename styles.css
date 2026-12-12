@@ -36,15 +36,28 @@ label{font-size:13px;font-weight:600;color:var(--mut);display:block;margin:12px 
 .nav-btn.active .nav-ico{transform:translateY(-2px) scale(1.12)}
 .nav-ico{transition:transform .2s}
 
-/* Home banner */
-.ad-banner{border-radius:20px;padding:22px 18px;color:#fff;background:linear-gradient(120deg,#141d5c,#2b3a9e 55%,#0da888);position:relative;overflow:hidden;box-shadow:0 10px 26px rgba(30,42,120,.35)}
-.ad-banner::after{content:'🎓';position:absolute;right:-8px;bottom:-26px;font-size:130px;opacity:.16;transform:rotate(-12deg)}
-.ad-banner h2{font-size:24px;line-height:1.25;max-width:78%}
-.ad-banner p{opacity:.92;font-size:13.5px;margin:8px 0 14px;max-width:80%}
-.ad-banner .cta{background:#fff;color:var(--indigo);font-weight:800;padding:11px 18px;border-radius:99px;font-size:14px;box-shadow:0 6px 16px rgba(0,0,0,.25)}
+/* Home banner — premium advertisement look */
+.ad-banner{border-radius:24px;padding:26px 20px 24px;color:#fff;background:linear-gradient(120deg,#141d5c,#2b3a9e 55%,#0da888);position:relative;overflow:hidden;box-shadow:0 14px 34px rgba(30,42,120,.38),inset 0 1px 0 rgba(255,255,255,.28);border:1px solid rgba(255,255,255,.22)}
+.ad-banner::before{content:'';position:absolute;inset:0;background:linear-gradient(115deg,rgba(255,255,255,.20) 0%,rgba(255,255,255,0) 42%),radial-gradient(340px 200px at 88% -30%,rgba(255,255,255,.28),rgba(255,255,255,0) 65%);pointer-events:none}
+.ad-banner::after{content:'🎓';position:absolute;right:-14px;bottom:-34px;font-size:140px;opacity:.13;transform:rotate(-12deg);pointer-events:none}
+.bn-orb{position:absolute;border-radius:50%;pointer-events:none}
+.bn-orb1{width:190px;height:190px;right:-64px;top:-84px;background:radial-gradient(circle at 35% 35%,rgba(255,255,255,.34),rgba(255,255,255,.05) 70%)}
+.bn-orb2{width:120px;height:120px;right:56px;bottom:-70px;background:radial-gradient(circle at 35% 35%,rgba(255,255,255,.26),rgba(255,255,255,.04) 70%)}
+.bn-orb3{width:54px;height:54px;left:-20px;bottom:-24px;background:radial-gradient(circle at 35% 35%,rgba(255,255,255,.22),rgba(255,255,255,.03) 70%)}
+.bn-dots{position:absolute;right:14px;top:14px;width:74px;height:44px;background-image:radial-gradient(rgba(255,255,255,.5) 2px,transparent 2.4px);background-size:13px 13px;opacity:.55;pointer-events:none}
+.bn-art{position:absolute;right:16px;bottom:16px;width:96px;height:96px;pointer-events:none}
+.bn-chip{position:absolute;display:flex;align-items:center;justify-content:center;background:rgba(255,255,255,.16);border:1px solid rgba(255,255,255,.38);border-radius:50%;box-shadow:0 8px 20px rgba(8,12,44,.28);backdrop-filter:blur(3px)}
+.bn-chip1{width:58px;height:58px;font-size:30px;right:6px;bottom:14px}
+.bn-chip2{width:40px;height:40px;font-size:20px;right:58px;bottom:52px}
+.bn-chip3{width:34px;height:34px;font-size:17px;right:0;bottom:66px}
+.ad-banner h2{font-size:26px;font-weight:800;line-height:1.28;letter-spacing:.2px;max-width:80%;text-shadow:0 2px 12px rgba(8,12,44,.35)}
+.ad-banner p{opacity:.94;font-size:14px;line-height:1.55;margin:9px 0 16px;max-width:78%}
+.ad-banner .cta{background:linear-gradient(180deg,#fff,#e9fbf5);color:var(--indigo);font-weight:800;padding:12px 20px;border-radius:99px;font-size:14.5px;box-shadow:0 8px 20px rgba(8,12,44,.32),inset 0 1px 0 #fff}
 .ad-banner .cta:active{transform:scale(.97)}
 .ad-banner.has-img::after{display:none}
+.ad-banner.has-img .bn-art,.ad-banner.has-img .bn-dots{opacity:.55}
 .ad-banner h2,.ad-banner p,.ad-banner .cta{position:relative;z-index:1}
+@media (max-width:380px){.ad-banner h2{font-size:23px;max-width:84%}.ad-banner p{max-width:82%}.bn-art{transform:scale(.82);transform-origin:bottom right}}
 .swatches{display:flex;gap:10px;flex-wrap:wrap;margin:4px 0 2px}
 .swatch{width:48px;height:48px;border-radius:14px;border:3px solid transparent;box-shadow:0 4px 12px rgba(23,32,58,.18)}
 .swatch.on{border-color:var(--ink);transform:scale(1.08)}
@@ -65,7 +78,6 @@ input[type=color]{cursor:pointer}
 .card:active{transform:scale(.98)}
 .thumb{height:92px;display:flex;align-items:center;justify-content:center;font-size:46px;position:relative;color:#fff}
 .badge{position:absolute;top:8px;left:8px;font-size:10.5px;font-weight:800;padding:3px 9px;border-radius:99px;letter-spacing:.4px}
-.badge.free{background:var(--mint);color:#fff}
 .badge.premium{background:var(--gold);color:#3a2700}
 .badge.jankari{background:#eef1fb;color:var(--indigo);border:1px solid #ccd4f2}
 .card-body{padding:10px 12px 12px}
@@ -73,7 +85,7 @@ input[type=color]{cursor:pointer}
 .src{font-size:11.5px;color:var(--mut);margin-top:3px}
 .price-row{display:flex;align-items:center;gap:7px;margin-top:7px}
 .price{font-weight:800;color:var(--indigo);font-size:15px}
-.price.free-p{color:var(--mint2)}
+.price-info{color:var(--mut);font-weight:700;font-size:12.5px}
 .mrp{text-decoration:line-through;color:var(--mut);font-size:12px}
 .off{color:var(--mint2);font-weight:800;font-size:12px}
 .rate{font-size:12px;color:var(--gold);font-weight:700;margin-top:4px}
