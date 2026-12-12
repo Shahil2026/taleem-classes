@@ -1,8 +1,9 @@
 // Taleem Classes — CONFIG
-// Jab Supabase project ban jaye, yahan uski URL aur anon key daal do.
-// Tab tak app LOCAL MODE me chalega: data isi phone me rahega (localStorage),
-// saare functions kaam karenge, bas doosre phone se data share nahi hoga.
+// Supabase server jud gaya hai: course, banner, settings, students,
+// enrollments, progress aur upload ki hui video/PDF/photo — sab server
+// par save hote hain, taaki Salman jo upload kare wo SAB students tak
+// pahunche. Internet na ho to app phone me saved (cached) data dikhata hai.
 window.TC_CONFIG = {
-  SUPABASE_URL: "",       // jaise: https://xxxx.supabase.co
-  SUPABASE_ANON_KEY: ""   // Supabase Settings > API > anon public key
+  SUPABASE_URL: "https://nbwxswvqnvszotxuybwk.supabase.co",
+  SUPABASE_ANON_KEY: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im5id3hzd3ZxbnZzem90eHV5YndrIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTcwODY3NDAsImV4cCI6MjExMjY2Mjc0MH0.oadhvDTfmcea83kpaPqtMv1OqrZmhtSWKqt_sEhofak"
 };
