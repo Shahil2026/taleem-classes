@@ -50,8 +50,251 @@ function loadDB(){
 }
 function saveDB(){try{localStorage.setItem(DB_KEY,JSON.stringify(DB));}catch(e){toast("⚠️ Phone ki storage bhar gayi hai — kuch badi photo/file hatao");}}
 
+// ---------- Supabase server sync ----------
+// Course, banner, settings, announcements, coupons, students, enrollments,
+// progress — sab server par. Upload ki hui video/PDF/photo Storage bucket
+// "tc-files" me jati hai, taaki har student ke phone par chale.
+// Internet na ho to phone me saved (cached) data chalta hai; likha hua kaam
+// pending queue me rehta hai aur online hote hi server par chala jata hai.
+// Admin PIN sirf isi phone par rehta hai, server par kabhi nahi jata.
+const SB_URL=(window.TC_CONFIG&&TC_CONFIG.SUPABASE_URL||"").replace(/\/+$/,"");
+const SB_KEY=(window.TC_CONFIG&&TC_CONFIG.SUPABASE_ANON_KEY||"");
+const SB_ON=!!(SB_URL&&SB_KEY);
+const SB_MAX_FILE=50*1024*1024; // Supabase free plan: ek file zyada se zyada 50 MB
+let sbSyncing=false, sbLastOk=0;
+function sbHeaders(extra){return Object.assign({apikey:SB_KEY,Authorization:"Bearer "+SB_KEY,"Content-Type":"application/json"},extra||{});}
+async function sbFetch(path,opts){
+  opts=opts||{};
+  const ctl=new AbortController();const timer=setTimeout(()=>ctl.abort(),25000);
+  try{
+    const r=await fetch(SB_URL+path,{method:opts.method||"GET",headers:sbHeaders(opts.headers),
+      body:opts.body!==undefined?JSON.stringify(opts.body):undefined,signal:ctl.signal});
+    const txt=await r.text();
+    let data=null;try{data=txt?JSON.parse(txt):null;}catch(e){}
+    if(!r.ok)throw new Error("Server error "+r.status+(data&&data.message?": "+data.message:""));
+    return data;
+  }finally{clearTimeout(timer);}
+}
+// --- pending queue (offline likha kaam) ---
+function sbPending(){try{return JSON.parse(localStorage.getItem("tc_pending_ops")||"[]");}catch(e){return[];}}
+function sbSetPending(q){try{localStorage.setItem("tc_pending_ops",JSON.stringify(q));}catch(e){}}
+async function sbWriteNow(method,path,body,prefer){
+  return sbFetch(path,{method,body,headers:{Prefer:prefer||"return=minimal"}});
+}
+function sbWrite(method,path,body,prefer){
+  if(!SB_ON)return Promise.resolve(false);
+  return sbWriteNow(method,path,body,prefer).then(()=>true).catch(e=>{
+    // Network band ho to queue me daal do; server ki galti (4xx) queue nahi hoti
+    if(!/^Server error 4/.test(e.message||"")){
+      const q=sbPending();q.push({m:method,p:path,b:body,pr:prefer});sbSetPending(q.slice(-200));
+    }else console.warn("Taleem sync:",e.message);
+    return false;
+  });
+}
+async function sbFlushPending(){
+  let q=sbPending();
+  while(q.length){
+    const op=q[0];
+    try{await sbWriteNow(op.m,op.p,op.b,op.pr);}
+    catch(e){
+      if(/^Server error 4/.test(e.message||"")){q.shift();sbSetPending(q);continue;}
+      return false; // abhi bhi offline
+    }
+    q.shift();sbSetPending(q);
+  }
+  return true;
+}
+// --- app <-> server field mapping ---
+const courseToRow=c=>({id:c.id,title:c.title,cat:c.cat,src:c.src||"Taleem Classes",emoji:c.emoji||"📚",
+  color:c.color||"",type:c.type||"video",free:!!c.free,price:c.price||0,discount:c.discount||0,
+  rating:c.rating||4.8,descr:c.desc||"",url:c.url||"",theme:c.thumb||"",
+  lessons:c.lessons||[],quiz:c.quiz||[]});
+const rowToCourse=r=>({id:r.id,title:r.title,cat:r.cat,src:r.src,emoji:r.emoji,color:r.color,
+  type:r.type||"video",free:!!r.free,price:r.price||0,discount:r.discount||0,rating:r.rating||4.8,
+  desc:r.descr||"",url:r.url||"",thumb:r.theme||"",lessons:r.lessons||[],quiz:r.quiz||[]});
+const enrollToRow=e=>({id:e.id,course_id:e.courseId,name:e.name,mobile:e.mobile,amount:e.amount||0,
+  utr:e.utr||"",coupon:e.coupon||"",status:e.status||"pending"});
+const rowToEnroll=r=>({id:r.id,courseId:r.course_id,name:r.name,mobile:r.mobile,amount:r.amount||0,
+  utr:r.utr||"",coupon:r.coupon||"",status:r.status||"pending",
+  at:r.created_at?Date.parse(r.created_at):Date.now()});
+const UPSERT="resolution=merge-duplicates,return=minimal";
+function pushCourse(c){if(c)sbWrite("POST","/rest/v1/tc_courses",courseToRow(c),UPSERT);}
+function pushSettings(){
+  if(!SB_ON)return;
+  const s=DB.settings;
+  sbWrite("POST","/rest/v1/tc_settings",[
+    {key:"appName",value:s.appName||"Taleem Classes"},
+    {key:"upiId",value:s.upiId||""},
+    {key:"support",value:s.support||""},
+    {key:"banner",value:JSON.stringify(s.banner||BANNER_DEFAULT)}
+  ],UPSERT);
+}
+function pushAnnouncement(a){sbWrite("POST","/rest/v1/tc_announcements",{id:a.id,title:a.title,body:a.body},UPSERT);}
+function pushCoupon(c){sbWrite("POST","/rest/v1/tc_coupons",{code:c.code,off:c.off,active:c.active!==false},UPSERT);}
+function pushStudent(s){sbWrite("POST","/rest/v1/tc_students",{mobile:s.mobile,name:s.name},UPSERT);}
+function pushEnrollment(e){sbWrite("POST","/rest/v1/tc_enrollments",enrollToRow(e),UPSERT);}
+function pushProgress(mobile,cid){
+  if(!mobile||!cid)return;
+  const done=DB.progress[mobile+":"+cid]||[];
+  const scores=DB.quizAttempts.filter(a=>a.mobile===mobile&&a.courseId===cid)
+    .map(a=>({score:a.score,total:a.total,at:a.at}));
+  sbWrite("POST","/rest/v1/tc_progress",
+    {id:mobile+":"+cid,mobile,course_id:cid,done,quiz_scores:scores,updated_at:new Date().toISOString()},UPSERT);
+}
+// --- file upload (Storage bucket tc-files) ---
+function sbPublicUrl(path){return SB_URL+"/storage/v1/object/public/tc-files/"+path;}
+function sbPathFromUrl(u){
+  const marker="/storage/v1/object/public/tc-files/";
+  const i=String(u||"").indexOf(marker);
+  return i<0?null:decodeURIComponent(String(u).slice(i+marker.length));
+}
+function uploadToStorage(file,folder,onProgress){
+  return new Promise((resolve,reject)=>{
+    if(!SB_ON)return reject(new Error("Server juda nahi hai"));
+    if(file.size>SB_MAX_FILE)return reject(new Error("File 50 MB se badi hai — chhoti file upload karo (free server ki limit hai)"));
+    const ext=(file.name&&file.name.includes("."))?file.name.split(".").pop().toLowerCase().replace(/[^a-z0-9]/g,""):"bin";
+    const path=folder+"/"+Date.now()+"-"+uid()+"."+(ext||"bin");
+    const xhr=new XMLHttpRequest();
+    xhr.open("POST",SB_URL+"/storage/v1/object/tc-files/"+path);
+    xhr.setRequestHeader("apikey",SB_KEY);
+    xhr.setRequestHeader("Authorization","Bearer "+SB_KEY);
+    xhr.setRequestHeader("x-upsert","true");
+    if(file.type)xhr.setRequestHeader("Content-Type",file.type);
+    xhr.upload.onprogress=e=>{if(e.lengthComputable&&onProgress)onProgress(Math.round(e.loaded/e.total*100));};
+    xhr.onload=()=>{
+      if(xhr.status>=200&&xhr.status<300)resolve(sbPublicUrl(path));
+      else reject(new Error("Upload nahi hua (server "+xhr.status+") — internet check karke dobara try karo"));
+    };
+    xhr.onerror=()=>reject(new Error("Upload nahi hua — internet band lagta hai. Online hokar dobara try karo"));
+    xhr.send(file);
+  });
+}
+function deleteFromStorage(urls){
+  const paths=(urls||[]).map(sbPathFromUrl).filter(Boolean);
+  if(paths.length)sbWrite("DELETE","/storage/v1/object/tc-files",{prefixes:paths});
+}
+function dataUrlToBlob(d){
+  const [head,b64]=d.split(","),mime=(head.match(/data:([^;]+)/)||[])[1]||"image/jpeg";
+  const bin=atob(b64),arr=new Uint8Array(bin.length);
+  for(let i=0;i<bin.length;i++)arr[i]=bin.charCodeAt(i);
+  return new Blob([arr],{type:mime});
+}
+// --- server se taaza data ---
+async function sbPullAll(){
+  const [courses,students,enrollments,coupons,announcements,settings,progress]=await Promise.all([
+    sbFetch("/rest/v1/tc_courses?select=*&order=created_at.desc"),
+    sbFetch("/rest/v1/tc_students?select=*&order=joined.asc"),
+    sbFetch("/rest/v1/tc_enrollments?select=*&order=created_at.desc"),
+    sbFetch("/rest/v1/tc_coupons?select=*"),
+    sbFetch("/rest/v1/tc_announcements?select=*&order=created_at.desc"),
+    sbFetch("/rest/v1/tc_settings?select=*"),
+    sbFetch("/rest/v1/tc_progress?select=*")
+  ]);
+  return{courses:courses||[],students:students||[],enrollments:enrollments||[],
+    coupons:coupons||[],announcements:announcements||[],settings:settings||[],progress:progress||[]};
+}
+async function syncFromServer(){
+  if(!SB_ON||sbSyncing)return;
+  sbSyncing=true;
+  try{
+    if(!await sbFlushPending())return; // offline — cached data hi chalega
+    let data=await sbPullAll();
+    // Pehli baar ka migration: server khaali ho aur is phone par pehle se
+    // course/banner/settings bane hon to pehle wo server par chadh jayen,
+    // taaki kuch khoye nahi. Students/enrollments/progress merge hote hain.
+    let migrated=false;
+    if(!data.courses.length&&DB.courses.length){
+      for(const c of DB.courses)await sbWriteNow("POST","/rest/v1/tc_courses",courseToRow(c),UPSERT);
+      migrated=true;
+    }
+    if(!data.announcements.length&&DB.announcements.length){
+      for(const a of DB.announcements)await sbWriteNow("POST","/rest/v1/tc_announcements",{id:a.id,title:a.title,body:a.body},UPSERT);
+      migrated=true;
+    }
+    if(!data.coupons.length&&DB.coupons.length){
+      for(const c of DB.coupons)await sbWriteNow("POST","/rest/v1/tc_coupons",{code:c.code,off:c.off,active:c.active!==false},UPSERT);
+      migrated=true;
+    }
+    const s=DB.settings;
+    const bannerCustom=JSON.stringify(s.banner||{})!==JSON.stringify(BANNER_DEFAULT);
+    if(!data.settings.length&&(s.upiId||s.support||bannerCustom)){
+      await sbWriteNow("POST","/rest/v1/tc_settings",[
+        {key:"appName",value:s.appName||"Taleem Classes"},{key:"upiId",value:s.upiId||""},
+        {key:"support",value:s.support||""},{key:"banner",value:JSON.stringify(s.banner||BANNER_DEFAULT)}],UPSERT);
+      migrated=true;
+    }
+    const serverMobiles=new Set(data.students.map(x=>x.mobile));
+    for(const st of DB.students)if(!serverMobiles.has(st.mobile)){
+      await sbWriteNow("POST","/rest/v1/tc_students",{mobile:st.mobile,name:st.name},UPSERT);migrated=true;
+    }
+    const serverEnroll=new Map(data.enrollments.map(x=>[x.id,x]));
+    for(const e of DB.enrollments){
+      const srv=serverEnroll.get(e.id);
+      if(!srv){await sbWriteNow("POST","/rest/v1/tc_enrollments",enrollToRow(e),UPSERT);migrated=true;}
+      else if(srv.status==="pending"&&(e.status==="approved"||e.status==="rejected")){
+        await sbWriteNow("POST","/rest/v1/tc_enrollments",enrollToRow(e),UPSERT);migrated=true;
+      }
+    }
+    const serverProg=new Map(data.progress.map(x=>[x.id,x]));
+    const localProgKeys=new Set([...Object.keys(DB.progress||{}),
+      ...DB.quizAttempts.map(a=>a.mobile+":"+a.courseId)]);
+    for(const k of localProgKeys){
+      const [mobile,cid]=[k.slice(0,k.indexOf(":")),k.slice(k.indexOf(":")+1)];
+      const localDone=DB.progress[k]||[];
+      const localScores=DB.quizAttempts.filter(a=>a.mobile===mobile&&a.courseId===cid)
+        .map(a=>({score:a.score,total:a.total,at:a.at}));
+      const srv=serverProg.get(k);
+      const srvDone=(srv&&srv.done)||[],srvScores=(srv&&Array.isArray(srv.quiz_scores))?srv.quiz_scores:[];
+      const done=[...new Set([...srvDone,...localDone])];
+      const scoreKeys=new Set(srvScores.map(x=>x.at+"_"+x.score));
+      const scores=[...srvScores,...localScores.filter(x=>!scoreKeys.has(x.at+"_"+x.score))];
+      if(!srv||done.length!==srvDone.length||scores.length!==srvScores.length){
+        await sbWriteNow("POST","/rest/v1/tc_progress",
+          {id:k,mobile,course_id:cid,done,quiz_scores:scores,updated_at:new Date().toISOString()},UPSERT);
+        migrated=true;
+      }
+    }
+    if(migrated)data=await sbPullAll();
+    // Server wala data lagao (Admin PIN aur bookmarks phone par hi rehte hain)
+    const before=JSON.stringify([DB.courses,DB.announcements,DB.coupons,DB.enrollments,DB.settings.banner,DB.settings.upiId]);
+    DB.courses=data.courses.map(rowToCourse);
+    DB.students=data.students.map(x=>({name:x.name,mobile:x.mobile,
+      joined:x.joined?Date.parse(x.joined):Date.now()}));
+    DB.enrollments=data.enrollments.map(rowToEnroll);
+    DB.coupons=data.coupons.map(x=>({code:x.code,off:x.off,active:x.active!==false}));
+    DB.announcements=data.announcements.map(x=>({id:x.id,title:x.title,body:x.body,
+      at:x.created_at?Date.parse(x.created_at):Date.now()}));
+    const setMap={};data.settings.forEach(x=>setMap[x.key]=x.value);
+    if(data.settings.length){
+      DB.settings.appName=setMap.appName||DB.settings.appName;
+      DB.settings.upiId=setMap.upiId||"";
+      DB.settings.support=setMap.support||"";
+      try{if(setMap.banner)DB.settings.banner=JSON.parse(setMap.banner);}catch(e){}
+    }
+    DB.progress={};DB.quizAttempts=[];
+    data.progress.forEach(p=>{
+      DB.progress[p.mobile+":"+p.course_id]=Array.isArray(p.done)?p.done:[];
+      (Array.isArray(p.quiz_scores)?p.quiz_scores:[]).forEach(q=>
+        DB.quizAttempts.push({courseId:p.course_id,mobile:p.mobile,score:q.score,total:q.total,at:q.at}));
+    });
+    sbLastOk=Date.now();
+    saveDB();
+    $("#brandName").textContent=DB.settings.appName||"Taleem Classes";
+    $("#bellDot").classList.toggle("hidden",!DB.announcements.length);
+    const after=JSON.stringify([DB.courses,DB.announcements,DB.coupons,DB.enrollments,DB.settings.banner,DB.settings.upiId]);
+    // Chalti hui video/quiz/form ko disturb mat karo — sirf safe screen refresh
+    if(before!==after&&$("#modal").classList.contains("hidden")&&
+       ["home","courses","mycourses","profile","announce","admin"].includes(curScreen)){
+      showScreen(curScreen,false);
+    }
+  }catch(e){
+    // Internet nahi / server nahi mila — cached data chalega, crash nahi hoga
+    console.warn("Taleem sync offline:",e.message);
+  }finally{sbSyncing=false;}
+}
+
 // ---------- File storage (IndexedDB — badi video/PDF ke liye) ----------
-// Backend abhi nahi hai, isliye upload ki hui file ISI phone me rehti hai.
+// Purane version ki local file ke liye. Nayi upload seedha server (Storage) par jati hai.
 function idbOpen(){return new Promise((res,rej)=>{
   const r=indexedDB.open("taleem_files",1);
   r.onupgradeneeded=()=>r.result.createObjectStore("files",{keyPath:"id"});
@@ -241,13 +484,13 @@ function ensureLogin(cb){
     if(name.length<2)return toast("Naam sahi se likho");
     if(!/^[6-9]\d{9}$/.test(mobile))return toast("10 digit ka sahi mobile number dalo");
     me={name,mobile};localStorage.setItem("tc_me",JSON.stringify(me));
-    if(!DB.students.find(s=>s.mobile===mobile))DB.students.push({name,mobile,joined:Date.now()});
+    if(!DB.students.find(s=>s.mobile===mobile)){const st={name,mobile,joined:Date.now()};DB.students.push(st);pushStudent(st);}
     saveDB();closeModal();toast("Swagat hai, "+name.split(" ")[0]+"! 🎉");cb();
   };
 }
 function enrollFree(cid){
   ensureLogin(()=>{
-    if(!myEnroll(cid))DB.enrollments.push({id:uid(),courseId:cid,name:me.name,mobile:me.mobile,amount:0,utr:"",status:"approved",at:Date.now()});
+    if(!myEnroll(cid)){const en={id:uid(),courseId:cid,name:me.name,mobile:me.mobile,amount:0,utr:"",status:"approved",at:Date.now()};DB.enrollments.push(en);pushEnrollment(en);}
     saveDB();toast("🎉 Enroll ho gaya! Padhai shuru karo");renderDetail();
   });
 }
@@ -287,8 +530,9 @@ function applyCoupon(cid){
 function claimPayment(amount){
   const utr=$("#utrIn").value.trim();
   if(utr.length<6)return toast("Sahi UTR / Transaction ID likho");
-  DB.enrollments.push({id:uid(),courseId:curCourse.id,name:me.name,mobile:me.mobile,amount,utr,
-    coupon:appliedCoupon?appliedCoupon.code:"",status:"pending",at:Date.now()});
+  const claim={id:uid(),courseId:curCourse.id,name:me.name,mobile:me.mobile,amount,utr,
+    coupon:appliedCoupon?appliedCoupon.code:"",status:"pending",at:Date.now()};
+  DB.enrollments.push(claim);pushEnrollment(claim);
   appliedCoupon=null;saveDB();closeModal();
   toast("✅ Claim bhej diya! Admin approve karega");renderDetail();
 }
@@ -315,7 +559,10 @@ function renderLearn(){
   clearObjUrls();
   let player="";
   if(l&&(l.playlist||l.video))player=`<div class="video-wrap"><iframe src="${ytEmbed(l)}" allow="accelerometer; autoplay; encrypted-media; picture-in-picture" allowfullscreen></iframe></div>`;
+  else if(l&&l.kind==="upload-video"&&l.fileUrl)player=`<div class="video-wrap"><video src="${esc(l.fileUrl)}" controls playsinline preload="metadata" style="width:100%;height:100%;background:#000"></video></div>`;
   else if(l&&l.kind==="upload-video")player=`<div class="video-wrap" id="upVideoBox"><div class="empty" style="color:#fff">⏳ Video load ho raha hai...</div></div>`;
+  else if(l&&l.kind==="upload-pdf"&&l.fileUrl)player=`<div class="pdf-wrap"><iframe src="${esc(l.fileUrl)}"></iframe></div>
+    <button class="btn btn-mint mt mb" onclick="location.href='${esc(l.fileUrl)}'">⬇️ PDF Download Karo</button>`;
   else if(l&&l.kind==="upload-pdf")player=`<div id="upPdfBox"><div class="empty">⏳ PDF load ho raha hai...</div></div>`;
   else if(l&&l.kind==="pdf-url")player=`<div class="pdf-wrap"><iframe src="${esc(l.pdfUrl)}"></iframe></div>
     <button class="btn btn-ghost mt mb" onclick="location.href='${esc(l.pdfUrl)}'">⬇️ PDF Download / Kholo</button>`;
@@ -336,7 +583,7 @@ function renderLearn(){
   ${c.lessons.map((x,i)=>`<button class="lesson ${done.includes(i)?'done':''}" onclick="curLesson=${i};renderLearn()">
     <span class="play">${done.includes(i)?"✓":(x.kind==="text"?"📄":"▶")}</span>
     <span><b>${esc(x.t)}</b><small>${i===curLesson?"Abhi chal raha hai":lessonKindLabel(x)}</small></span></button>`).join("")}`;
-  if(l&&(l.kind==="upload-video"||l.kind==="upload-pdf"))fillUpload(l);
+  if(l&&(l.kind==="upload-video"||l.kind==="upload-pdf")&&!l.fileUrl)fillUpload(l);
 }
 function lessonKindLabel(l){
   return {"upload-video":"🎬 Upload ki hui Video","upload-pdf":"📄 PDF Notes","pdf-url":"📄 PDF Notes (link)","text":"Notes / Jankari"}[l.kind]||"Video";
@@ -361,7 +608,7 @@ function markDone(){
   const k=me.mobile+":"+curCourse.id;
   DB.progress[k]=DB.progress[k]||[];
   if(!DB.progress[k].includes(curLesson))DB.progress[k].push(curLesson);
-  saveDB();
+  saveDB();pushProgress(me.mobile,curCourse.id);
   if(progressPct(curCourse.id)===100)toast("🏆 Badhai ho! Course pura ho gaya!");
   else toast("✓ Lesson pura mark ho gaya");
   renderLearn();
@@ -400,7 +647,7 @@ function quizNext(){
   if(quizState.i+1<curCourse.quiz.length){quizState.i++;quizState.sel=-1;quizState.answered=false;renderQuiz();return;}
   const total=curCourse.quiz.length,pct=Math.round(quizState.score/total*100);
   DB.quizAttempts.push({courseId:curCourse.id,mobile:me.mobile,score:quizState.score,total,at:Date.now()});
-  saveDB();
+  saveDB();pushProgress(me.mobile,curCourse.id);
   $("#screen-quiz").innerHTML=`<div class="empty"><span class="big">${pct>=70?"🏆":pct>=40?"👍":"💪"}</span>
     <b style="font-size:22px;color:var(--ink)">${quizState.score}/${total} sahi (${pct}%)</b><br>
     ${pct>=70?"Bahut badhiya! Tum taiyaar ho.":pct>=40?"Achha hai, thodi aur practice karo.":"Koi baat nahi — lesson dobara dekho aur phir try karo."}
@@ -435,7 +682,7 @@ function renderProfile(){
   ${DB.settings.support?`<button class="menu-item" onclick="location.href='https://wa.me/91${esc(DB.settings.support.replace(/\D/g,'').slice(-10))}'"><span class="mi">💬</span>Madad (WhatsApp)<span class="arr">›</span></button>`:""}
   <button class="menu-item" onclick="adminGate()"><span class="mi">👨‍💼</span>Admin Panel<span class="arr">🔒 ›</span></button>
   ${me?`<button class="menu-item" onclick="logout()"><span class="mi">🚪</span>Logout<span class="arr">›</span></button>`:""}
-  <p class="meta" style="text-align:center;margin-top:18px">Taleem Classes v1.1</p>`;
+  <p class="meta" style="text-align:center;margin-top:18px">Taleem Classes v1.2</p>`;
 }
 function logout(){me=null;localStorage.removeItem("tc_me");toast("Logout ho gaya");renderProfile();}
 function renderAnnounce(){
@@ -484,6 +731,7 @@ function renderAdmin(){
       <div class="stat"><b>${inr(today)}</b><span>📅 Aaj ki Sale</span></div>
     </div>
     ${pending.length?`<div class="info-box mt">⏳ <b>${pending.length} payment claim</b> approval ke liye baki hai. Neeche "Payments" me check karo.</div>`:""}
+    <div class="info-box">${SB_ON?(sbLastOk?"☁️ <b>Server se juda hai</b> — jo upload/add karoge wo sab students tak pahunchega.":"☁️ Server se judne ki koshish ho rahi hai — internet check karo. Abhi phone me saved data dikh raha hai."):"⚠️ Server juda nahi hai — data isi phone me hai."}</div>
     ${!DB.settings.upiId?`<div class="info-box">⚠️ <b>UPI ID abhi bhari nahi hai</b> — paid course ka payment nahi chalega. Settings me jaakar UPI ID aur support number bharo.</div>`:""}`;
   else if(adminTab==="courses")body=`
     <button class="btn btn-mint mb" onclick="courseForm()">➕ Naya Course Add Karo</button>
@@ -517,15 +765,20 @@ function renderAdmin(){
 }
 function decideEnroll(id,ok){
   const e=DB.enrollments.find(x=>x.id===id);if(!e)return;
-  e.status=ok?"approved":"rejected";saveDB();
+  e.status=ok?"approved":"rejected";saveDB();pushEnrollment(e);
   toast(ok?"✅ Approve ho gaya — student ka course khul gaya":"❌ Reject kar diya");
   renderAdmin();
 }
 function delCourse(id){
   if(!confirm("Ye course delete kar dein? Student ke My Courses se bhi hat jayega."))return;
   const c=courseById(id);
-  if(c)(c.lessons||[]).forEach(l=>{if(l.fileId)idbDel(l.fileId);});
-  DB.courses=DB.courses.filter(x=>x.id!==id);saveDB();toast("🗑️ Course delete ho gaya");renderAdmin();
+  if(c){
+    (c.lessons||[]).forEach(l=>{if(l.fileId)idbDel(l.fileId);});
+    deleteFromStorage([c.thumb,...(c.lessons||[]).map(l=>l.fileUrl)]);
+  }
+  DB.courses=DB.courses.filter(x=>x.id!==id);saveDB();
+  sbWrite("DELETE","/rest/v1/tc_courses?id=eq."+encodeURIComponent(id));
+  toast("🗑️ Course delete ho gaya");renderAdmin();
 }
 let courseDraft=null;
 function courseForm(id){
@@ -589,15 +842,29 @@ function compressImage(file,cb){
   };
   reader.readAsDataURL(file);
 }
-function saveCourse(id){
+async function saveCourse(id){
   const title=$("#cfTitle").value.trim();if(title.length<3)return toast("Course ka naam likho");
+  // Theme photo phone se chuni gayi ho to pehle server par upload karo,
+  // taaki har student ko wahi photo dikhe. Upload na ho paye to photo
+  // course ke saath hi save ho jati hai (data URL) — phir bhi sabko dikhegi.
+  if(courseDraft.thumb&&courseDraft.thumb.startsWith("data:")&&SB_ON){
+    const btn=document.querySelector("#modalCard .btn-primary");
+    try{
+      if(btn){btn.disabled=true;btn.textContent="⏳ Photo server par ja rahi hai...";}
+      const blob=dataUrlToBlob(courseDraft.thumb);
+      courseDraft.thumb=await uploadToStorage(
+        new File([blob],"theme.jpg",{type:blob.type||"image/jpeg"}),"themes",
+        pct=>{if(btn)btn.textContent="⏳ Photo upload ho rahi hai... "+pct+"%";});
+    }catch(e){console.warn("Theme upload:",e.message);}
+  }
   const data={title,cat:$("#cfCat").value,emoji:$("#cfEmoji").value||"📚",
     color:courseDraft.color,thumb:courseDraft.thumb||"",
     price:+$("#cfPrice").value||0,discount:Math.min(100,+$("#cfDisc").value||0),
     free:$("#cfFree").checked,desc:$("#cfDesc").value.trim(),src:"Taleem Classes",type:"video",rating:4.8};
-  if(id)Object.assign(courseById(id),data);
-  else DB.courses.unshift({id:uid(),lessons:[],quiz:[],...data});
-  saveDB();closeModal();toast("💾 Course save ho gaya");renderAdmin();
+  let saved;
+  if(id){Object.assign(courseById(id),data);saved=courseById(id);}
+  else{saved={id:uid(),lessons:[],quiz:[],...data};DB.courses.unshift(saved);}
+  saveDB();pushCourse(saved);closeModal();toast("💾 Course save ho gaya — sab students ko dikhega");renderAdmin();
 }
 function lessonForm(cid){
   openModal(`<h3>➕ Lesson Add Karo</h3>
@@ -614,10 +881,10 @@ function lessonForm(cid){
   <input id="lfUrl" placeholder="https://youtube.com/watch?v=... ya playlist link"></div>
   <div id="lfVideoFile" class="hidden"><label>Video File Chuno (phone se)</label>
   <input type="file" id="lfVFile" accept="video/*">
-  <p class="meta">ℹ️ Upload ki hui video isi phone me save hogi aur app ke andar chalegi. Badi file me samay lagega.</p></div>
+  <p class="meta">ℹ️ Video server par upload hogi aur SAB students ke phone par app ke andar chalegi. Ek file zyada se zyada 50 MB.</p></div>
   <div id="lfPdfFile" class="hidden"><label>PDF File Chuno (phone se)</label>
   <input type="file" id="lfPFile" accept="application/pdf,.pdf">
-  <p class="meta">ℹ️ Upload ki hui PDF isi phone me save hogi — student app ke andar padh aur download kar sakega.</p></div>
+  <p class="meta">ℹ️ PDF server par upload hogi — sab students app ke andar padh aur download kar sakenge. Ek file zyada se zyada 50 MB.</p></div>
   <div id="lfPdfUrl" class="hidden"><label>PDF ka Link (URL)</label>
   <input id="lfPUrl" placeholder="https://.../notes.pdf"></div>
   <label>Notes (chaaho to)</label><textarea id="lfNotes" rows="3" placeholder="Is lesson ke main points..."></textarea>
@@ -644,10 +911,16 @@ async function saveLesson(cid){
     }else if(type==="upload-video"||type==="upload-pdf"){
       const f=(type==="upload-video"?$("#lfVFile"):$("#lfPFile")).files[0];
       if(!f)return toast("Pehle file chuno");
-      const btn=$("#lfSave");btn.textContent="⏳ Upload ho raha hai...";btn.disabled=true;
-      const fid=uid();
-      await idbPut(fid,f,f.name);
-      lesson={...lesson,kind:type,fileId:fid,fileName:f.name,fileSize:f.size};
+      if(f.size>SB_MAX_FILE)return toast("⚠️ File 50 MB se badi hai ("+Math.round(f.size/1048576)+" MB) — free server par ek file zyada se zyada 50 MB ja sakti hai. Video ko chhota/compress karke upload karo, ya YouTube link use karo");
+      const btn=$("#lfSave");btn.disabled=true;btn.textContent="⏳ Server par upload ho raha hai... 0%";
+      try{
+        const fileUrl=await uploadToStorage(f,type==="upload-video"?"videos":"pdfs",
+          pct=>{btn.textContent="⏳ Server par upload ho raha hai... "+pct+"%";});
+        lesson={...lesson,kind:type,fileUrl,fileName:f.name,fileSize:f.size};
+      }catch(err){
+        btn.disabled=false;btn.textContent="💾 Lesson Save Karo";
+        return toast("⚠️ "+err.message);
+      }
     }else if(type==="pdf-url"){
       const u=$("#lfPUrl").value.trim();
       if(!/^https?:\/\//.test(u))return toast("Sahi PDF link dalo (https:// se shuru ho)");
@@ -656,7 +929,7 @@ async function saveLesson(cid){
   }catch(e){return toast("⚠️ File save nahi ho payi — phone me jagah check karo");}
   c.lessons.push(lesson);
   if(c.type==="info")c.type="video";
-  saveDB();closeModal();toast("💾 Lesson add ho gaya");renderAdmin();
+  saveDB();pushCourse(c);closeModal();toast("💾 Lesson add ho gaya — sab students ko dikhega");renderAdmin();
 }
 function quizForm(cid){
   const c=courseById(cid);c.quiz=c.quiz||[];
@@ -674,12 +947,17 @@ function saveQuiz(cid){
   if(q.length<3||opts.some(o=>!o))return toast("Sawal aur chaaro option likho");
   const c=courseById(cid);c.quiz=c.quiz||[];
   c.quiz.push({q,options:opts,answer:+$("#qfA").value,exp:$("#qfExp").value.trim()});
-  saveDB();toast("💾 Sawal add ho gaya ("+c.quiz.length+" sawal)");quizForm(cid);
+  saveDB();pushCourse(c);toast("💾 Sawal add ho gaya ("+c.quiz.length+" sawal)");quizForm(cid);
+}
+function delCoupon(code){
+  DB.coupons=DB.coupons.filter(x=>x.code!==code);saveDB();
+  sbWrite("DELETE","/rest/v1/tc_coupons?code=eq."+encodeURIComponent(code));
+  couponForm();
 }
 function couponForm(){
   openModal(`<h3>🎟️ Coupon Codes</h3>
   ${DB.coupons.map(c=>`<div class="row-card"><b>${esc(c.code)}</b> — ${c.off}% chhoot
-    <button class="btn btn-danger btn-sm" style="float:right" onclick="DB.coupons=DB.coupons.filter(x=>x.code!=='${esc(c.code)}');saveDB();couponForm()">🗑️</button></div>`).join("")||'<p class="meta">Abhi koi coupon nahi hai.</p>'}
+    <button class="btn btn-danger btn-sm" style="float:right" onclick="delCoupon('${esc(c.code)}')">🗑️</button></div>`).join("")||'<p class="meta">Abhi koi coupon nahi hai.</p>'}
   <label>Naya Coupon Code</label><input id="cpNew" placeholder="Jaise: TALEEM50" style="text-transform:uppercase">
   <label>Chhoot %</label><input id="cpOff" type="number" value="50" min="1" max="100">
   <button class="btn btn-primary mt" onclick="saveCoupon()">💾 Coupon Banao</button>`);
@@ -688,7 +966,7 @@ function saveCoupon(){
   const code=$("#cpNew").value.trim().toUpperCase(),off=Math.min(100,+$("#cpOff").value||0);
   if(code.length<3||!off)return toast("Code aur chhoot sahi likho");
   if(DB.coupons.find(c=>c.code===code))return toast("Ye code pehle se hai");
-  DB.coupons.push({code,off,active:true});saveDB();toast("🎟️ Coupon ban gaya: "+code);couponForm();
+  const cp={code,off,active:true};DB.coupons.push(cp);saveDB();pushCoupon(cp);toast("🎟️ Coupon ban gaya: "+code);couponForm();
 }
 function announceForm(){
   openModal(`<h3>📢 Announcement Bhejo</h3>
@@ -699,8 +977,9 @@ function announceForm(){
 function saveAnnounce(){
   const t=$("#anTitle").value.trim(),b=$("#anBody").value.trim();
   if(t.length<2)return toast("Title likho");
-  DB.announcements.unshift({id:uid(),title:t,body:b,at:Date.now()});
-  saveDB();closeModal();toast("📢 Announcement bhej diya");renderAdmin();
+  const ann={id:uid(),title:t,body:b,at:Date.now()};
+  DB.announcements.unshift(ann);
+  saveDB();pushAnnouncement(ann);closeModal();toast("📢 Announcement bhej diya — sab students ko dikhega");renderAdmin();
 }
 let bannerDraft=null;
 function bannerForm(){
@@ -752,11 +1031,11 @@ function saveBanner(){
   DB.settings.banner={title:bannerDraft.title.trim()||BANNER_DEFAULT.title,
     subtitle:bannerDraft.subtitle.trim(),button:bannerDraft.button.trim(),
     preset:bannerDraft.preset||"indigo",color:bannerDraft.color||"",image:bannerDraft.image||""};
-  saveDB();closeModal();toast("🎨 Banner badal gaya — Home par dekho!");showScreen("home");
+  saveDB();pushSettings();closeModal();toast("🎨 Banner badal gaya — sab students ko dikhega!");showScreen("home");
 }
 function resetBanner(){
   DB.settings.banner={...BANNER_DEFAULT};
-  saveDB();closeModal();toast("↩️ Banner pehle jaisa ho gaya");showScreen("home");
+  saveDB();pushSettings();closeModal();toast("↩️ Banner pehle jaisa ho gaya");showScreen("home");
 }
 function settingsForm(){
   openModal(`<h3>⚙️ Settings</h3>
@@ -778,7 +1057,7 @@ function saveSettings(){
   DB.settings.support=$("#stSupport").value.trim();
   DB.settings.appName=$("#stName").value.trim()||"Taleem Classes";
   $("#brandName").textContent=DB.settings.appName;
-  saveDB();closeModal();toast("💾 Settings save ho gayi");renderAdmin();
+  saveDB();pushSettings();closeModal();toast("💾 Settings save ho gayi");renderAdmin();
 }
 async function changePin(){
   const oldP=$("#pinOld").value.trim(),newP=$("#pinNew").value.trim();
@@ -791,4 +1070,10 @@ async function changePin(){
 loadDB();
 $("#brandName").textContent=DB.settings.appName||"Taleem Classes";
 showScreen("home",false);
+// App khulte hi server se taaza data; online wapas aane par aur
+// app dobara saamne aane par bhi. Har 90 second me halki check.
+syncFromServer();
+window.addEventListener("online",()=>syncFromServer());
+document.addEventListener("visibilitychange",()=>{if(!document.hidden)syncFromServer();});
+setInterval(()=>{if(!document.hidden)syncFromServer();},90000);
 setTimeout(()=>{$("#splash").classList.add("gone");$("#app").classList.remove("hidden");},1400);
