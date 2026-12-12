@@ -48,7 +48,7 @@ const BANNER_PRESETS={
 function defaultDB(){return{
   dataVersion:2,
   settings:{appName:"Taleem Classes",upiId:"",support:"",adminPinHash:"",banner:{...BANNER_DEFAULT},
-    banners:null,categories:null,daily:{}},
+    banners:null,categories:null,daily:{},studentAccounts:{}},
   courses:[],students:[],enrollments:[],coupons:[],announcements:[],
   progress:{},quizAttempts:[],bookmarks:[]
 };}
@@ -59,6 +59,7 @@ function loadDB(){
   if(!("banners" in DB.settings))DB.settings.banners=null;
   if(!("categories" in DB.settings))DB.settings.categories=null;
   if(!DB.settings.daily||typeof DB.settings.daily!=="object")DB.settings.daily={};
+  if(!DB.settings.studentAccounts||typeof DB.settings.studentAccounts!=="object")DB.settings.studentAccounts={};
   // Migration v2 (Salman ki demand): purane version ke 29 seeded free course
   // (id f01..f29) existing installs se bhi hata do. Admin ke add kiye course,
   // students, settings, coupons, announcements sab surakshit rehte hain —
@@ -284,6 +285,18 @@ async function syncFromServer(){
     if(!serverKeys.has("daily")&&s.daily&&Object.keys(s.daily).length)
       extraRows.push({key:"daily",value:JSON.stringify(s.daily)});
     if(extraRows.length){await sbWriteNow("POST","/rest/v1/tc_settings",extraRows,UPSERT);migrated=true;}
+    // Student accounts (mobile -> email/uid): dono taraf ka data jod kar rakho,
+    // taaki kisi ka account link kabhi na khoye.
+    let serverAccounts={};
+    try{const row=data.settings.find(x=>x.key==="studentAccounts");
+      if(row)serverAccounts=JSON.parse(row.value)||{};}catch(e){}
+    const mergedAccounts={...serverAccounts,...(s.studentAccounts||{})};
+    if(JSON.stringify(mergedAccounts)!==JSON.stringify(serverAccounts)&&Object.keys(mergedAccounts).length){
+      await sbWriteNow("POST","/rest/v1/tc_settings",
+        [{key:"studentAccounts",value:JSON.stringify(mergedAccounts)}],UPSERT);
+      migrated=true;
+    }
+    s.studentAccounts=mergedAccounts;
     const serverMobiles=new Set(data.students.map(x=>x.mobile));
     for(const st of DB.students)if(!serverMobiles.has(st.mobile)){
       await sbWriteNow("POST","/rest/v1/tc_students",{mobile:st.mobile,name:st.name},UPSERT);migrated=true;
@@ -402,9 +415,11 @@ function showScreen(name,push=true){
   $$(".screen").forEach(s=>s.classList.add("hidden"));
   $("#screen-"+name).classList.remove("hidden");
   $$(".nav-btn").forEach(b=>b.classList.toggle("active",b.dataset.nav===name));
-  $("#backBtn").classList.toggle("hidden",NAV_SCREENS.includes(name));
+  $("#backBtn").classList.toggle("hidden",NAV_SCREENS.includes(name)||name==="login");
+  $("#bottomnav").classList.toggle("hidden",name==="login");
+  $("#topbar").classList.toggle("hidden",name==="login");
   $("#screens").scrollTop=0;
-  ({home:renderHome,courses:renderCourses,tests:renderTests,detail:renderDetail,learn:renderLearn,
+  ({login:renderLogin,home:renderHome,courses:renderCourses,tests:renderTests,detail:renderDetail,learn:renderLearn,
     daily:renderDaily,leaderboard:renderLeaderboard,
     mycourses:renderMy,profile:renderProfile,announce:renderAnnounce,admin:renderAdmin}[name]||(()=>{}))();
 }
@@ -734,21 +749,261 @@ function renderDetail(){
   ${c.quiz&&c.quiz.length?`<button class="btn btn-ghost mt" onclick="${enrolled?`startQuiz('${c.id}')`:`toast('🔒 Pehle enroll karo, phir test khulega')`}">📝 Test Do (${c.quiz.length} sawal)</button>`:""}`}
   <div class="sticky-bar">${priceBlock}${stickyBtn}</div>`;
 }
-function ensureLogin(cb){
-  if(me)return cb();
-  openModal(`<h3>👋 Pehle apna naam batao</h3>
-  <p class="meta">Course lene ke liye naam aur mobile number chahiye. OTP nahi aayega.</p>
-  <label>Poora Naam</label><input id="liName" placeholder="Jaise: Salman Ansari">
-  <label>Mobile Number (10 digit)</label><input id="liMobile" type="tel" maxlength="10" placeholder="9876543210">
-  <button class="btn btn-primary mt" id="liGo">Shuru Karo ›</button>`);
-  $("#liGo").onclick=()=>{
-    const name=$("#liName").value.trim(), mobile=$("#liMobile").value.trim();
-    if(name.length<2)return toast("Naam sahi se likho");
-    if(!/^[6-9]\d{9}$/.test(mobile))return toast("10 digit ka sahi mobile number dalo");
-    me={name,mobile};localStorage.setItem("tc_me",JSON.stringify(me));
-    if(!DB.students.find(s=>s.mobile===mobile)){const st={name,mobile,joined:Date.now()};DB.students.push(st);pushStudent(st);}
-    saveDB();closeModal();toast("Swagat hai, "+name.split(" ")[0]+"! 🎉");cb();
+// ---------- LOGIN (Supabase Auth: Email+Password aur Google) ----------
+// Account se pehchan judti hai; enrollments/progress mobile number se jude
+// rehte hain, isliye purane naam+mobile wale student ka data bhi jud jata hai
+// jab wo usi mobile se account banata hai. Email/uid ka link tc_settings ke
+// "studentAccounts" me save hota hai (nayi table ki zaroorat nahi).
+let authSession=null, afterLoginCb=null, loginTab="login", googleEnabled=null;
+try{authSession=JSON.parse(localStorage.getItem("tc_session")||"null");}catch(e){}
+function saveSession(sess){
+  authSession=sess;
+  if(sess)localStorage.setItem("tc_session",JSON.stringify(sess));
+  else localStorage.removeItem("tc_session");
+}
+async function authFetch(path,opts){
+  opts=opts||{};
+  const headers={apikey:SB_KEY,"Content-Type":"application/json"};
+  if(opts.token)headers.Authorization="Bearer "+opts.token;
+  const r=await fetch(SB_URL+"/auth/v1"+path,{method:opts.method||"POST",headers,
+    body:opts.body!==undefined?JSON.stringify(opts.body):undefined});
+  const txt=await r.text();let data=null;try{data=txt?JSON.parse(txt):null;}catch(e){}
+  if(!r.ok){
+    const msg=(data&&(data.msg||data.message||data.error_description||data.error))||("Server error "+r.status);
+    throw new Error(authErrText(msg));
+  }
+  return data;
+}
+function authErrText(msg){
+  msg=String(msg||"");
+  if(/invalid login credentials/i.test(msg))return "Email ya password galat hai";
+  if(/email not confirmed/i.test(msg))return "Pehle email par aaya confirmation link kholo, phir login karo";
+  if(/already registered|already exists/i.test(msg))return "Ye email pehle se registered hai — login karo";
+  if(/password/i.test(msg)&&/least|short|weak/i.test(msg))return "Password kam se kam 6 akshar ka rakho";
+  if(/rate limit|too many/i.test(msg))return "Bahut zyada koshish ho gayi — thodi der baad try karo";
+  if(/invalid email/i.test(msg))return "Sahi email likho";
+  return msg;
+}
+function sessionFromAuth(data){
+  if(!data||!data.access_token)return null;
+  const u=data.user||{};
+  const meta=u.user_metadata||{};
+  return{access_token:data.access_token,refresh_token:data.refresh_token,
+    expires_at:Date.now()+(data.expires_in||3600)*1000,
+    user:{id:u.id||"",email:u.email||"",name:meta.name||meta.full_name||"",
+      mobile:meta.mobile||""}};
+}
+function applySession(sess){
+  saveSession(sess);
+  if(!sess){me=null;localStorage.removeItem("tc_me");return;}
+  const u=sess.user;
+  // Mobile metadata me na ho to purane account-link se dhoondho
+  let mobile=u.mobile||"";
+  if(!mobile){
+    const hit=Object.entries(DB.settings.studentAccounts||{})
+      .find(([m,a])=>a&&(a.uid===u.id||(u.email&&a.email===u.email)));
+    if(hit)mobile=hit[0];
+  }
+  me={name:u.name||(u.email?u.email.split("@")[0]:"Student"),mobile,email:u.email||"",uid:u.id||""};
+  localStorage.setItem("tc_me",JSON.stringify(me));
+  localStorage.removeItem("tc_guest");
+  if(mobile)linkStudentAccount();
+}
+function linkStudentAccount(){
+  if(!me||!me.mobile)return;
+  if(!DB.students.find(s=>s.mobile===me.mobile)){
+    const st={name:me.name,mobile:me.mobile,joined:Date.now()};
+    DB.students.push(st);pushStudent(st);
+  }
+  DB.settings.studentAccounts=DB.settings.studentAccounts||{};
+  DB.settings.studentAccounts[me.mobile]={email:me.email||"",uid:me.uid||"",name:me.name};
+  saveDB();
+  pushSettingKey("studentAccounts",JSON.stringify(DB.settings.studentAccounts));
+}
+async function refreshSession(){
+  if(!authSession||!authSession.refresh_token)return false;
+  try{
+    const data=await authFetch("/token?grant_type=refresh_token",
+      {body:{refresh_token:authSession.refresh_token}});
+    const sess=sessionFromAuth(data);
+    if(sess){applySession(sess);return true;}
+  }catch(e){/* refresh fail — login dobara karna hoga */}
+  saveSession(null);me=null;localStorage.removeItem("tc_me");
+  return false;
+}
+async function checkGoogleEnabled(){
+  if(googleEnabled!==null||!SB_ON)return googleEnabled;
+  try{
+    const r=await fetch(SB_URL+"/auth/v1/settings",{headers:{apikey:SB_KEY}});
+    const d=await r.json();
+    googleEnabled=!!(d&&d.external&&d.external.google);
+  }catch(e){googleEnabled=false;}
+  return googleEnabled;
+}
+function googleLogin(){
+  if(!googleEnabled)return toast("Google login abhi chalu nahi hai — email se login karo, jald aa raha hai");
+  const redirect=location.origin+location.pathname;
+  location.href=SB_URL+"/auth/v1/authorize?provider=google&redirect_to="+encodeURIComponent(redirect);
+}
+async function handleAuthRedirect(){
+  // Google login / password reset ke baad Supabase token URL ke hash me bhejta hai
+  if(!location.hash||location.hash.length<2)return false;
+  const p=new URLSearchParams(location.hash.slice(1));
+  const access=p.get("access_token"),type=p.get("type");
+  if(!access)return false;
+  history.replaceState(null,"",location.pathname+location.search);
+  try{
+    const user=await authFetch("/user",{method:"GET",token:access});
+    const sess=sessionFromAuth({access_token:access,refresh_token:p.get("refresh_token"),
+      expires_in:+p.get("expires_in")||3600,user});
+    applySession(sess);
+    if(type==="recovery"){setTimeout(()=>newPasswordModal(),600);}
+    else toast("🎉 Login ho gaya! Swagat hai, "+(me.name.split(" ")[0]||""));
+    return true;
+  }catch(e){toast("⚠️ Login pura nahi hua — dobara try karo");return false;}
+}
+function newPasswordModal(){
+  openModal(`<h3>🔑 Naya Password Banao</h3>
+  <label>Naya Password (kam se kam 6 akshar)</label>
+  <input id="npPass" type="password" placeholder="Naya password likho">
+  <button class="btn btn-primary mt" id="npGo">💾 Password Badal Do</button>`);
+  $("#npGo").onclick=async()=>{
+    const pass=$("#npPass").value;
+    if(pass.length<6)return toast("Password kam se kam 6 akshar ka rakho");
+    try{
+      await authFetch("/user",{method:"PUT",token:authSession.access_token,body:{password:pass}});
+      closeModal();toast("✅ Password badal gaya! Ab naye password se login hoga");
+    }catch(e){toast("⚠️ "+e.message);}
   };
+}
+function completeProfileModal(cb){
+  openModal(`<h3>📱 Mobile Number Jodo</h3>
+  <p class="meta">Course aur payment ke liye mobile number zaroori hai. Agar pehle isi number se course liya tha to wo apne aap jud jayega.</p>
+  <label>Mobile Number (10 digit)</label>
+  <input id="cpMobile" type="tel" maxlength="10" placeholder="9876543210">
+  <button class="btn btn-primary mt" id="cpGo">✅ Jod Do</button>`);
+  $("#cpGo").onclick=()=>{
+    const mobile=$("#cpMobile").value.trim();
+    if(!/^[6-9]\d{9}$/.test(mobile))return toast("10 digit ka sahi mobile number dalo");
+    me.mobile=mobile;
+    if(authSession){authSession.user.mobile=mobile;saveSession(authSession);}
+    localStorage.setItem("tc_me",JSON.stringify(me));
+    linkStudentAccount();closeModal();toast("✅ Mobile number jud gaya!");
+    if(cb)cb();
+  };
+}
+function ensureLogin(cb){
+  if(me&&me.mobile)return cb();
+  if(me&&!me.mobile)return completeProfileModal(cb);
+  afterLoginCb=cb;
+  showScreen("login");
+  toast("🔐 Pehle login karo, phir aage badho");
+}
+function afterLogin(){
+  const cb=afterLoginCb;afterLoginCb=null;
+  if(me&&!me.mobile)return completeProfileModal(()=>{showScreen("home",false);if(cb)cb();});
+  showScreen("home",false);
+  if(cb)cb();
+}
+function renderLogin(){
+  const isLogin=loginTab==="login";
+  $("#screen-login").innerHTML=`
+  <div class="login-hero">
+    <div class="login-logo">🎓</div>
+    <h1>${esc(DB.settings.appName||"Taleem Classes")}</h1>
+    <p>Padhai sabke liye — video, notes, mock test aur daily practice</p>
+  </div>
+  <div class="login-card">
+    <h3>${isLogin?"👋 Wapas Swagat Hai!":"✨ Naya Account Banao"}</h3>
+    <p class="meta">${isLogin?"Login karke apni padhai jaari rakho":"Ek minute me account banao aur padhai shuru karo"}</p>
+    <div class="tabs" style="margin-top:16px">
+      <button class="${isLogin?'on':''}" onclick="loginTab='login';renderLogin()">Login</button>
+      <button class="${!isLogin?'on':''}" onclick="loginTab='signup';renderLogin()">Naya Account</button>
+    </div>
+    ${isLogin?`
+    <label>📧 Email</label><input id="lgEmail" type="email" placeholder="tumhara@email.com" autocomplete="email">
+    <label>🔑 Password</label><input id="lgPass" type="password" placeholder="Apna password" autocomplete="current-password">
+    <div style="text-align:right;margin-top:9px"><button class="login-link" onclick="forgotPassword()">Password bhool gaye?</button></div>
+    <button class="btn btn-primary mt" id="lgGo">🚀 Login Karo</button>`
+    :`
+    <label>👤 Poora Naam</label><input id="suName" placeholder="Jaise: Salman Ansari" autocomplete="name">
+    <label>📧 Email</label><input id="suEmail" type="email" placeholder="tumhara@email.com" autocomplete="email">
+    <label>📱 Mobile Number (10 digit)</label><input id="suMobile" type="tel" maxlength="10" placeholder="9876543210">
+    <label>🔑 Password (kam se kam 6 akshar)</label><input id="suPass" type="password" placeholder="Naya password banao" autocomplete="new-password">
+    <button class="btn btn-mint mt" id="suGo">✨ Account Banao</button>`}
+    <div class="or-row">YA</div>
+    <button class="google-btn ${googleEnabled===false?'off':''}" onclick="googleLogin()">
+      <span class="g">G</span> Google se Login Karo</button>
+    ${googleEnabled===false?`<p class="meta" style="text-align:center;margin-top:9px">Google login jald chalu hoga — tab tak email se login karo.</p>`:""}
+  </div>
+  <button class="guest-btn" onclick="guestEnter()">👀 Guest me Course Dekho ›</button>
+  <p class="meta" style="text-align:center">Bina login sirf course dekh sakte ho —<br>enroll aur test ke liye login zaroori hai.</p>`;
+  if(isLogin)$("#lgGo").onclick=doLogin;else $("#suGo").onclick=doSignup;
+  if(googleEnabled===null)checkGoogleEnabled().then(()=>{if(curScreen==="login")renderLogin();});
+}
+function guestEnter(){
+  localStorage.setItem("tc_guest","1");
+  showScreen("home",false);
+  toast("👀 Guest mode — course dekho, lene ke liye login karna hoga");
+}
+async function doLogin(){
+  const email=$("#lgEmail").value.trim().toLowerCase(),pass=$("#lgPass").value;
+  if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email))return toast("Sahi email likho");
+  if(!pass)return toast("Password likho");
+  const btn=$("#lgGo");btn.disabled=true;btn.textContent="⏳ Login ho raha hai...";
+  try{
+    const data=await authFetch("/token?grant_type=password",{body:{email,password:pass}});
+    applySession(sessionFromAuth(data));
+    toast("🎉 Login ho gaya! Swagat hai, "+(me.name.split(" ")[0]||""));
+    syncFromServer();
+    afterLogin();
+  }catch(e){
+    btn.disabled=false;btn.textContent="🚀 Login Karo";
+    toast("⚠️ "+e.message);
+  }
+}
+async function doSignup(){
+  const name=$("#suName").value.trim(),email=$("#suEmail").value.trim().toLowerCase(),
+    mobile=$("#suMobile").value.trim(),pass=$("#suPass").value;
+  if(name.length<2)return toast("Poora naam likho");
+  if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email))return toast("Sahi email likho");
+  if(!/^[6-9]\d{9}$/.test(mobile))return toast("10 digit ka sahi mobile number dalo");
+  if(pass.length<6)return toast("Password kam se kam 6 akshar ka rakho");
+  const btn=$("#suGo");btn.disabled=true;btn.textContent="⏳ Account ban raha hai...";
+  try{
+    const data=await authFetch("/signup",{body:{email,password:pass,data:{name,mobile}}});
+    if(data&&data.access_token){
+      applySession(sessionFromAuth(data));
+      toast("🎉 Account ban gaya! Swagat hai, "+name.split(" ")[0]);
+      syncFromServer();
+      afterLogin();
+    }else{
+      // Email confirmation chalu hai — pehle email confirm karna hoga
+      loginTab="login";renderLogin();
+      toast("📧 Email par confirmation link bheja hai — use kholo, phir login karo");
+    }
+  }catch(e){
+    btn.disabled=false;btn.textContent="✨ Account Banao";
+    toast("⚠️ "+e.message);
+  }
+}
+async function forgotPassword(){
+  const email=($("#lgEmail")&&$("#lgEmail").value.trim().toLowerCase())||"";
+  if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email))
+    return toast("Pehle upar apna email likho, phir 'Password bhool gaye' dabao");
+  try{
+    await authFetch("/recover",{body:{email,redirect_to:location.origin+location.pathname}});
+    toast("📧 Password badalne ka link email par bheja hai — inbox check karo");
+  }catch(e){toast("⚠️ "+e.message);}
+}
+async function authLogout(){
+  try{
+    if(authSession)await authFetch("/logout",{token:authSession.access_token});
+  }catch(e){/* server par fail ho to bhi phone se logout ho jayega */}
+  saveSession(null);me=null;
+  localStorage.removeItem("tc_me");localStorage.removeItem("tc_guest");
+  toast("Logout ho gaya 👋");
+  showScreen("login",false);
 }
 function enrollFree(cid){
   ensureLogin(()=>{
@@ -1168,13 +1423,13 @@ function renderProfile(){
   <div class="row-card" style="text-align:center;padding:24px">
     <div style="font-size:56px">${me?"🧑‍🎓":"👤"}</div>
     <b style="font-size:19px">${me?esc(me.name):"Guest Student"}</b>
-    <div class="meta">${me?"📱 "+esc(me.mobile):"Login karke apne course yahan dekho"}</div>
+    <div class="meta">${me?("📱 "+esc(me.mobile||"—")+(me.email?"<br>📧 "+esc(me.email):"")):"Login karke apne course yahan dekho"}</div>
     ${me?`<div class="detail-stats" style="margin-top:16px">
       <div class="dstat"><b>⭐ ${pointsOf(me.mobile)}</b><span>Points</span></div>
       <div class="dstat"><b>🏆 #${myRank()||"-"}</b><span>Rank</span></div>
       <div class="dstat"><b>🔥 ${myStreak()}</b><span>Din Streak</span></div>
       <div class="dstat"><b>🎒 ${mine}</b><span>Courses</span></div>
-    </div>`:`<button class="btn btn-primary mt" onclick="ensureLogin(()=>renderProfile())">Login Karo</button>`}
+    </div>`:`<button class="btn btn-primary mt" onclick="showScreen('login')">🔐 Login / Naya Account</button>`}
   </div>
   <button class="menu-item" onclick="showScreen('mycourses')"><span class="mi">🎒</span>My Courses<span class="arr">›</span></button>
   <button class="menu-item" onclick="showScreen('tests')"><span class="mi">📝</span>Tests aur Daily Practice<span class="arr">›</span></button>
@@ -1182,10 +1437,9 @@ function renderProfile(){
   <button class="menu-item" onclick="showScreen('announce')"><span class="mi">📢</span>Announcements<span class="arr">›</span></button>
   ${DB.settings.support?`<button class="menu-item" onclick="location.href='https://wa.me/91${esc(DB.settings.support.replace(/\D/g,'').slice(-10))}'"><span class="mi">💬</span>Madad (WhatsApp)<span class="arr">›</span></button>`:""}
   <button class="menu-item" onclick="adminGate()"><span class="mi">👨‍💼</span>Admin Panel<span class="arr">🔒 ›</span></button>
-  ${me?`<button class="menu-item" onclick="logout()"><span class="mi">🚪</span>Logout<span class="arr">›</span></button>`:""}
+  ${me?`<button class="menu-item" onclick="authLogout()"><span class="mi">🚪</span>Logout<span class="arr">›</span></button>`:""}
   <p class="meta" style="text-align:center;margin-top:18px">Taleem Classes v1.3</p>`;
 }
-function logout(){me=null;localStorage.removeItem("tc_me");toast("Logout ho gaya");renderProfile();}
 function renderAnnounce(){
   $("#screen-announce").innerHTML=`<div class="sec-head" style="margin-top:2px"><h3>📢 Announcements</h3></div>`+
   (DB.announcements.length?DB.announcements.map(a=>`<div class="row-card"><b>${esc(a.title)}</b>
@@ -1275,7 +1529,8 @@ function renderAdmin(){
     :`<div class="empty"><span class="big">✅</span>Koi pending payment nahi hai.</div>`;
   else if(adminTab==="students")body=DB.students.length?DB.students.map(s=>{
     const en=DB.enrollments.filter(e=>e.mobile===s.mobile);
-    return `<div class="row-card"><b>👤 ${esc(s.name)}</b><div class="meta">📱 ${esc(s.mobile)} • ${en.filter(e=>e.status==="approved").length} course chalu • ${inr(en.filter(e=>e.status==="approved").reduce((a,e)=>a+(e.amount||0),0))} diya</div></div>`;}).join("")
+    const acc=(DB.settings.studentAccounts||{})[s.mobile];
+    return `<div class="row-card"><b>👤 ${esc(s.name)}</b><div class="meta">📱 ${esc(s.mobile)}${acc&&acc.email?" • 📧 "+esc(acc.email):""} • ${en.filter(e=>e.status==="approved").length} course chalu • ${inr(en.filter(e=>e.status==="approved").reduce((a,e)=>a+(e.amount||0),0))} diya</div></div>`;}).join("")
     :`<div class="empty"><span class="big">👥</span>Abhi koi student nahi hai.</div>`;
   else if(adminTab==="more")body=`
     <button class="menu-item" onclick="bannersManager()"><span class="mi">🎨</span>Home Banners (${effectiveBanners().length}) — Customize Karo<span class="arr">›</span></button>
@@ -1798,7 +2053,18 @@ async function changePin(){
 // ---------- Boot ----------
 loadDB();
 $("#brandName").textContent=DB.settings.appName||"Taleem Classes";
-showScreen("home",false);
+(async()=>{
+  // Google login / password reset se wapas aaye hon to token hash me hoga
+  const fromRedirect=await handleAuthRedirect();
+  // Saved session hai to login yaad rakho; token purana ho to refresh karo
+  if(authSession&&authSession.expires_at&&Date.now()>authSession.expires_at-60000)
+    await refreshSession();
+  if(authSession)applySession(authSession);
+  else{me=null;localStorage.removeItem("tc_me");} // purana naam+mobile login ab account login se badla
+  if(me||fromRedirect||localStorage.getItem("tc_guest"))showScreen("home",false);
+  else showScreen("login",false);
+  if(me&&!me.mobile)setTimeout(()=>completeProfileModal(),900);
+})();
 // App khulte hi server se taaza data; online wapas aane par aur
 // app dobara saamne aane par bhi. Har 90 second me halki check.
 syncFromServer();
