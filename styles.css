@@ -281,3 +281,28 @@ h1.title{font-size:21px;line-height:1.35;margin:16px 0 6px}
 .or-row::before,.or-row::after{content:'';flex:1;height:1.5px;background:var(--line)}
 .login-link{color:var(--mint2);font-weight:800;font-size:14px}
 .guest-btn{display:block;width:100%;text-align:center;padding:15px;font-weight:800;color:var(--indigo);font-size:15px}
+
+/* Students management (admin) */
+.stu-row{display:flex;align-items:center;gap:12px;width:100%;background:#fff;border-radius:14px;
+  padding:13px 14px;margin-bottom:9px;box-shadow:0 3px 10px rgba(23,32,58,.06);text-align:left}
+.stu-row:active{transform:scale(.99)}
+.stu-row .grow{flex:1;min-width:0}
+.stu-row b{font-size:15px}
+.stu-row small{color:var(--mut);display:block;font-size:12.5px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.stu-row .arr{color:var(--mut);font-size:20px;flex:none}
+.stu-ava{flex:none;width:46px;height:46px;border-radius:99px;color:#fff;font-weight:900;font-size:19px;
+  display:flex;align-items:center;justify-content:center;
+  background:linear-gradient(135deg,var(--indigo),var(--mint))}
+/* YouTube single video preview */
+.yt-preview{display:flex;gap:12px;align-items:center;background:#fff;border:1.5px solid var(--line);
+  border-radius:14px;padding:10px;margin-top:10px;font-size:14px}
+.yt-preview img{width:104px;height:59px;object-fit:cover;border-radius:9px;flex:none;background:#e8ecf6}
+/* Playlist import preview list */
+.pl-list{max-height:300px;overflow-y:auto;background:#fff;border:1.5px solid var(--line);
+  border-radius:14px;margin-top:10px}
+.pl-row{display:flex;align-items:center;gap:10px;padding:8px 11px;border-bottom:1px solid var(--line);font-size:13.5px}
+.pl-row:last-child{border-bottom:none}
+.pl-row img{width:64px;height:36px;object-fit:cover;border-radius:6px;flex:none;background:#e8ecf6}
+.pl-num{flex:none;width:26px;text-align:center;font-weight:800;color:var(--indigo)}
+/* File upload input saaf dikhe */
+input[type="file"]{background:#fff;border:1.5px dashed var(--mint);border-radius:12px;padding:12px;width:100%}
