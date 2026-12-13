@@ -142,7 +142,7 @@ async function sbFlushPending(){
 // Purana data (quiz = sirf sawalon ki list) bhi bilkul waisa hi chalta hai.
 function packQuiz(c){
   const meta=c.meta||{};
-  const hasMeta=!!(meta.validity||(meta.features&&meta.features.length)||meta.studentsBase||(meta.folders&&meta.folders.length)||meta.teacherId);
+  const hasMeta=!!(meta.validity||meta.validityDays||(meta.features&&meta.features.length)||meta.studentsBase||(meta.folders&&meta.folders.length)||meta.teacherId);
   return hasMeta?{meta,questions:c.quiz||[]}:(c.quiz||[]);
 }
 function unpackQuiz(q){
@@ -412,10 +412,11 @@ async function syncFromServer(){
     }
     saveDB();
     $("#brandName").textContent=DB.settings.appName||"Taleem Classes";
-    $("#bellDot").classList.toggle("hidden",!(DB.announcements.length||(DB.settings.jobAlerts||[]).length));
+    updateBell();
     const after=JSON.stringify([DB.courses,DB.announcements,DB.coupons,DB.enrollments,DB.settings.banner,DB.settings.banners,DB.settings.categories,DB.settings.daily,DB.settings.upiId,DB.settings.liveClasses,DB.settings.teachers,DB.settings.currentAffairs,DB.settings.ebooks,DB.settings.jobAlerts,DB.settings.doubts]);
     // Chalti hui video/quiz/mock test/form ko disturb mat karo — sirf safe screen refresh
-    if(before!==after&&$("#modal").classList.contains("hidden")&&
+    const typing=document.activeElement&&/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
+    if(before!==after&&!typing&&$("#modal").classList.contains("hidden")&&
        ["home","courses","tests","leaderboard","mycourses","profile","announce","admin","live","doubts","affairs","library","teachers","jobs"].includes(curScreen)){
       showScreen(curScreen,false);
     }
@@ -479,12 +480,13 @@ function showScreen(name,push=true){
   $("#topbar").classList.toggle("hidden",name==="login");
   $("#screens").scrollTop=0;
   ({login:renderLogin,home:renderHome,courses:renderCourses,tests:renderTests,detail:renderDetail,folder:renderFolder,learn:renderLearn,
-    daily:renderDaily,leaderboard:renderLeaderboard,live:renderLive,livewatch:renderLiveWatch,
+    daily:renderDaily,leaderboard:renderLeaderboard,quiz:()=>{if(quizState)renderQuiz();},mock:()=>{if(mockState&&!mockState.submitted)renderMock();},live:renderLive,livewatch:renderLiveWatch,
     doubts:renderDoubts,affairs:renderAffairs,library:renderLibrary,downloads:renderDownloads,
     bookmarks:renderBookmarks,teachers:renderTeachers,jobs:renderJobs,
     mycourses:renderMy,profile:renderProfile,announce:renderAnnounce,admin:renderAdmin}[name]||(()=>{}))();
 }
 function goBack(){
+  if(window.pdfViewerOpen&&pdfViewerOpen())return closePdfViewer();
   if(!$("#modal").classList.contains("hidden"))return closeModal();
   if(navStack.length)return showScreen(navStack.pop(),false);
   if(curScreen!=="home"&&curScreen!=="login")return showScreen("home",false);
@@ -494,6 +496,7 @@ function goBack(){
 // Sirf Home/Login par false lautao; wahan Android shell
 // "Dobara dabao to app band hoga" dikhakar doosri baar me band karega.
 function tcHandleBack(){
+  if(window.pdfViewerOpen&&pdfViewerOpen()){closePdfViewer();return true;}
   if(!$("#modal").classList.contains("hidden")){closeModal();return true;}
   if(document.fullscreenElement){try{document.exitFullscreen();}catch(e){}return true;}
   if(curScreen==="admin"&&typeof adminTab!=="undefined"&&adminTab!=="dash"){
@@ -540,16 +543,25 @@ function attemptPoints(a){
   return (a.score||0)*10;
 }
 function pointsOf(mobile){
-  return DB.quizAttempts.filter(a=>a.mobile===mobile).reduce((s,a)=>s+attemptPoints(a),0);
+  // Points farming band: har test ke sirf sabse achhe attempt ke points
+  const best={};
+  DB.quizAttempts.filter(a=>a.mobile===mobile).forEach(a=>{
+    const k=a.courseId+"|"+(a.mock===undefined||a.mock===null?"":a.mock);
+    best[k]=Math.max(best[k]||0,attemptPoints(a));
+  });
+  return Object.values(best).reduce((s,v)=>s+v,0);
 }
 function leaderboardData(){
   const byMobile={};
   DB.students.forEach(s=>byMobile[s.mobile]={name:s.name,mobile:s.mobile,points:0,tests:0});
+  const bestBy={};
   DB.quizAttempts.forEach(a=>{
     if(!byMobile[a.mobile])byMobile[a.mobile]={name:"Student",mobile:a.mobile,points:0,tests:0};
-    byMobile[a.mobile].points+=attemptPoints(a);
     byMobile[a.mobile].tests++;
+    const k=a.mobile+"|"+a.courseId+"|"+(a.mock===undefined||a.mock===null?"":a.mock);
+    bestBy[k]=Math.max(bestBy[k]||0,attemptPoints(a));
   });
+  Object.entries(bestBy).forEach(([k,v])=>{byMobile[k.split("|")[0]].points+=v;});
   return Object.values(byMobile).sort((x,y)=>y.points-x.points||y.tests-x.tests);
 }
 function myRank(){
@@ -627,6 +639,25 @@ function filteredCourses(wantTests){
   });
 }
 
+// ---------- Chhote helpers (v1.8 fixes) ----------
+function sortedJobs(){
+  const today=dateKey();
+  return [...lmsArr("jobAlerts")].sort((x,y)=>{
+    const xd=x.lastDate||"9999-12-31",yd=y.lastDate||"9999-12-31";
+    const xe=xd<today,ye=yd<today;
+    if(xe!==ye)return xe?1:-1; // expired sabse neeche
+    return xe?yd.localeCompare(xd):xd.localeCompare(yd);
+  });
+}
+function bellCount(){return DB.announcements.length+lmsArr("jobAlerts").length;}
+function updateBell(){
+  const seen=parseInt(localStorage.getItem("tc_bell_seen")||"0",10)||0;
+  const el=$("#bellDot");if(el)el.classList.toggle("hidden",bellCount()<=seen);
+}
+function validHttpUrl(u){return /^https?:\/\/[^\s]+$/i.test(String(u||"").trim());}
+function lastWatched(){try{return JSON.parse(localStorage.getItem("tc_last_watched")||"null");}catch(e){return null;}}
+function saveLastWatched(cid,idx){try{localStorage.setItem("tc_last_watched",JSON.stringify({cid,idx,at:Date.now()}));}catch(e){}}
+
 // ---------- HOME ----------
 function bannerStyle(b){
   if(b.image)return `background-image:linear-gradient(120deg,rgba(10,26,63,.82),rgba(138,90,6,.5)),url('${esc(b.image)}');background-size:cover;background-position:center`;
@@ -640,7 +671,7 @@ function bannerHtml(b){
     <span class="bn-art" aria-hidden="true"><span class="bn-chip bn-chip1">📚</span><span class="bn-chip bn-chip2">✏️</span><span class="bn-chip bn-chip3">🏆</span></span>
     <h2>${esc(b.title).replace(/\n/g,"<br>")}</h2>
     ${b.subtitle?`<p>${esc(b.subtitle)}</p>`:""}
-    ${b.button?`<button class="cta" onclick="tabFilter='all';showScreen('courses')">${esc(b.button)}</button>`:""}
+    ${b.button?`<button class="cta" onclick="closeModal();tabFilter='all';showScreen('courses')">${esc(b.button)}</button>`:""}
   </div>`;
 }
 let bannerAutoTimer=null;
@@ -649,6 +680,23 @@ function greetingText(){
   const h=new Date().getHours();
   const g=h<12?"Suprabhat ☀️":h<17?"Namaste 🙏":"Shubh Sandhya 🌆";
   return me?`${g}, ${esc(me.name.split(" ")[0])}!`:`${g}!`;
+}
+function renderGlobalSearch(){
+  const box=$("#globalResults");if(!box)return;
+  const q=searchQ.trim().toLowerCase();
+  if(q.length<2){box.innerHTML="";return;}
+  const hit=s=>String(s||"").toLowerCase().includes(q);
+  const courses=DB.courses.filter(c=>hit(c.title)||hit(c.cat)||hit(c.src)).slice(0,4);
+  const books=lmsArr("ebooks").filter(b=>hit(b.title)||hit(b.cat)).slice(0,4);
+  const teachers=lmsArr("teachers").filter(t=>hit(t.name)||hit(t.subject)).slice(0,3);
+  const jobs=sortedJobs().filter(j=>hit(j.title)).slice(0,3);
+  const live=sortedLive().filter(l=>hit(l.title)).slice(0,3);
+  if(!courses.length&&!books.length&&!teachers.length&&!jobs.length&&!live.length){
+    box.innerHTML=`<div class="empty" style="padding:18px"><span class="big">🔍</span>"${esc(searchQ)}" ke liye kuch nahi mila.</div>`;return;
+  }
+  box.innerHTML=`<div class="sec-head"><h3>🔍 Search Result</h3><button onclick="searchQ='';renderHome()">Saaf karo ✕</button></div>`+
+  courses.map(courseCard).join("")+books.map(ebookCard).join("")+
+  teachers.map(teacherCard).join("")+jobs.map(jobCard).join("")+live.map(liveCard).join("");
 }
 function renderHome(){
   const all=DB.courses.filter(c=>!isTestSeries(c));
@@ -661,7 +709,9 @@ function renderHome(){
   const streak=myStreak();
   const cont=me?DB.enrollments.filter(e=>e.mobile===me.mobile&&e.status==="approved")
     .map(e=>courseById(e.courseId)).filter(c=>c&&!isTestSeries(c)&&c.lessons.length)
-    .sort((a,b)=>progressPct(b.id)-progressPct(a.id)).slice(0,3):[];
+    .sort((a,b)=>{const lw=lastWatched();
+      if(lw&&lw.cid===a.id)return -1;if(lw&&lw.cid===b.id)return 1;
+      return progressPct(b.id)-progressPct(a.id);}).slice(0,3):[];
   $("#screen-home").innerHTML=`
   <div class="greet">
     <div class="avatar">${me?"🧑‍🎓":"🎓"}</div>
@@ -672,7 +722,8 @@ function renderHome(){
     ${banners.map(b=>`<div class="bn-slide">${bannerHtml(b)}</div>`).join("")}
   </div>
   ${banners.length>1?`<div class="bn-dots-row" id="bnDots">${banners.map((_,i)=>`<span class="${i===0?'on':''}"></span>`).join("")}</div>`:""}
-  <div class="searchbar"><input id="homeSearch" placeholder="🔍 Course search karo — jaise BPSC TRE" value="${esc(searchQ)}"></div>
+  <div class="searchbar"><input id="homeSearch" placeholder="🔍 Search karo — course, book, teacher, job..." value="${esc(searchQ)}"></div>
+  <div id="globalResults"></div>
   <div class="cat-row">${categories().map(c=>`<button class="cat-item ${catFilter===c.name?'on':''}" onclick="setCat(decodeURIComponent('${encodeURIComponent(c.name)}'));setTab('all');showScreen('courses')"><span class="cat-ico">${c.emoji}</span>${esc(c.name)}</button>`).join("")}</div>
   <div class="quick-grid">
     ${[["🔴","Live Class","showScreen('live')"],["❓","Doubts","showScreen('doubts')"],
@@ -711,13 +762,14 @@ function renderHome(){
   ${lmsArr("teachers").length?`<div class="sec-head"><h3>👨‍🏫 Hamare Teachers</h3><button onclick="showScreen('teachers')">Sab dekho ›</button></div>
   <div class="teacher-grid">${lmsArr("teachers").slice(0,4).map(teacherCard).join("")}</div>`:""}
   ${lmsArr("jobAlerts").length?`<div class="sec-head"><h3>💼 Job Alerts</h3><button onclick="showScreen('jobs')">Sab dekho ›</button></div>
-  ${[...lmsArr("jobAlerts")].sort((a,b)=>(a.lastDate||"9999").localeCompare(b.lastDate||"9999")).slice(0,3).map(jobCard).join("")}`:""}
+  ${sortedJobs().slice(0,3).map(jobCard).join("")}`:""}
   ${prem.length?`<div class="sec-head"><h3>⭐ Premium Courses</h3><button onclick="setTab('premium');showScreen('courses')">Sab dekho ›</button></div>
   <div class="grid">${prem.slice(0,4).map(courseCard).join("")}</div>`:""}
   ${DB.courses.some(c=>c.type==="info")?`<div class="info-box" style="margin-top:20px">ℹ️ <b>Jankari</b> label wale course sirf jankari page hain — unka video app ke andar nahi chalta, official portal ka rasta diya gaya hai. Baaki sab video app ke andar hi chalte hain.</div>`:""}`;
-  $("#homeSearch").addEventListener("input",e=>{searchQ=e.target.value;});
-  $("#homeSearch").addEventListener("change",()=>showScreen("courses"));
-  $("#bellDot").classList.toggle("hidden",!(DB.announcements.length||lmsArr("jobAlerts").length));
+  $("#homeSearch").addEventListener("input",e=>{searchQ=e.target.value;renderGlobalSearch();});
+  $("#homeSearch").addEventListener("change",()=>{if(searchQ.trim().length<2)showScreen("courses");});
+  if(searchQ.trim().length>=2)renderGlobalSearch();
+  updateBell();
   // Banner carousel: dots + apne aap aage badhna
   stopBannerAuto();
   const car=$("#bnCarousel");
@@ -738,7 +790,9 @@ function renderHome(){
 function continueCard(c){
   const pct=progressPct(c.id);
   const done=me?(DB.progress[me.mobile+":"+c.id]||[]):[];
-  const nextIdx=c.lessons.findIndex((_,i)=>!done.includes(i));
+  const lw=lastWatched();
+  let nextIdx=(lw&&lw.cid===c.id&&c.lessons[lw.idx]&&!done.includes(lw.idx))?lw.idx:-1;
+  if(nextIdx<0)nextIdx=c.lessons.findIndex((_,i)=>!done.includes(i));
   return `<button class="cont-card" onclick="startLearn('${c.id}',${nextIdx<0?0:nextIdx})">
     <span class="cont-thumb" style="${thumbStyle(c)}">${c.thumb?"":(c.emoji||"📚")}</span>
     <span class="grow"><b>${esc(c.title)}</b>
@@ -787,7 +841,7 @@ function renderTests(){
 }
 
 // ---------- COURSE DETAIL ----------
-function openCourse(id){curCourse=courseById(id);showScreen("detail");}
+function openCourse(id){closeModal();curCourse=courseById(id);showScreen("detail");}
 function lessonRow(c,l,i){
   const open=isEnrolled(c.id)||l.demo;
   const done=me?(DB.progress[me.mobile+":"+c.id]||[]):[];
@@ -936,6 +990,10 @@ function renderDetail(){
       <span class="arr">›</span></button>`:"";})()}
   ${(()=>{const lv=sortedLive().filter(x=>x.courseId===c.id).slice(0,4);
     return lv.length?`<div class="sec-head"><h3>🔴 Is Course ki Live Classes</h3></div>${lv.map(liveCard).join("")}`:"";})()}
+  <div class="flex mt">
+    <button class="btn btn-ghost" onclick="toggleWishlist('${c.id}',this)">${typeof wishlist==="function"&&wishlist().includes(c.id)?"❤️ Wishlist me hai":"🤍 Wishlist me Dalo"}</button>
+    <button class="btn btn-ghost" onclick="shareCourse('${c.id}')">📤 Share Karo</button>
+  </div>
   <div class="sticky-bar">${priceBlock}${stickyBtn}</div>`;
 }
 // ---------- LOGIN (Supabase Auth: Email+Password aur Google) ----------
@@ -959,7 +1017,7 @@ async function authFetch(path,opts){
   const txt=await r.text();let data=null;try{data=txt?JSON.parse(txt):null;}catch(e){}
   if(!r.ok){
     const msg=(data&&(data.msg||data.message||data.error_description||data.error))||("Server error "+r.status);
-    throw new Error(authErrText(msg));
+    const err=new Error(authErrText(msg));err.status=r.status;throw err;
   }
   return data;
 }
@@ -1016,7 +1074,11 @@ async function refreshSession(){
       {body:{refresh_token:authSession.refresh_token}});
     const sess=sessionFromAuth(data);
     if(sess){applySession(sess);return true;}
-  }catch(e){/* refresh fail — login dobara karna hoga */}
+  }catch(e){
+    // Internet band ho to logout mat karo — cached login chalta rahega.
+    // Sirf server ke mana karne (4xx) par hi session saaf karo.
+    if(!(e.status>=400&&e.status<500))return true;
+  }
   saveSession(null);me=null;localStorage.removeItem("tc_me");
   return false;
 }
@@ -1191,7 +1253,7 @@ async function forgotPassword(){
   if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email))
     return toast("Pehle upar apna email likho, phir 'Password bhool gaye' dabao");
   try{
-    await authFetch("/recover",{body:{email,redirect_to:location.origin+location.pathname}});
+    await authFetch("/recover?redirect_to="+encodeURIComponent(location.origin+location.pathname),{body:{email}});
     toast("📧 Password badalne ka link email par bheja hai — inbox check karo");
   }catch(e){toast("⚠️ "+e.message);}
 }
@@ -1213,6 +1275,7 @@ function enrollFree(cid){
   });
 }
 function buyCourse(cid){
+  appliedCoupon=null;
   const c=courseById(cid), fp=finalPrice(c);
   ensureLogin(()=>{
     const upi=DB.settings.upiId;
@@ -1248,6 +1311,9 @@ function applyCoupon(cid){
 function claimPayment(amount){
   const utr=$("#utrIn").value.trim();
   if(utr.length<6)return toast("Sahi UTR / Transaction ID likho");
+  if(isEnrolled(curCourse.id))return toast("✅ Tum pehle se is course me enroll ho");
+  if(DB.enrollments.some(e=>e.utr&&e.utr===utr&&e.mobile!==me.mobile))
+    return toast("⚠️ Ye UTR pehle kisi aur ke payment me use ho chuka hai — sahi UTR likho");
   let claim=myEnroll(curCourse.id);
   if(claim&&claim.status!=="approved"){
     claim.amount=amount;claim.utr=utr;claim.coupon=appliedCoupon?appliedCoupon.code:"";
@@ -1271,7 +1337,13 @@ function startLearn(cid,idx=0){
     curCourse=c;showScreen("detail");
     return toast("🔒 Pehle enroll karo, phir ye lesson khulega");
   }
-  curCourse=c;curLesson=idx;showScreen("learn");
+  const en=myEnroll(cid);
+  if(en&&en.status==="approved"&&c.meta&&c.meta.validityDays&&en.at&&
+     Date.now()>en.at+c.meta.validityDays*86400000){
+    curCourse=c;showScreen("detail");
+    return toast("⏰ Is course ki validity khatm ho gayi hai — dobara enroll karke padhai jaari rakho");
+  }
+  curCourse=c;curLesson=idx;saveLastWatched(cid,idx);showScreen("learn");
 }
 function ytEmbed(l){
   if(l.playlist)return `https://www.youtube-nocookie.com/embed/videoseries?list=${encodeURIComponent(l.playlist)}&rel=0`;
@@ -1489,8 +1561,14 @@ function tcpSeekCommit(v){
   if(d)tcpSeekTo(d*v/1000);
   tcpShowControls(true);
 }
+let tcpLastSave=0;
 function tcpPaintTime(cur,fromSeek){
   const d=tcpDuration();
+  // Video kahan chhoda tha, yaad rakho (sirf lesson video, live nahi)
+  if(curScreen==="learn"&&curCourse&&cur>5&&d&&cur<d-10&&Date.now()-tcpLastSave>5000){
+    tcpLastSave=Date.now();
+    try{localStorage.setItem("tc_vpos_"+curCourse.id+"_"+curLesson,String(Math.floor(cur)));}catch(e){}
+  }
   const curEl=$("#tcpCur"),durEl=$("#tcpDur"),seek=$("#tcpSeek");
   if(curEl)curEl.textContent=fmtDur(cur);
   if(durEl)durEl.textContent=fmtDur(d);
@@ -1577,7 +1655,10 @@ function initHtml5Player(src){
   const v=$("#tcpVideo");tcp.el=v;
   v.playbackRate=tcpSpeed;
   const spin=$("#tcpSpinner");
-  v.addEventListener("loadedmetadata",()=>{tcp.ready=true;if(spin)spin.classList.add("hidden");tcpPaintTime(0);});
+  v.addEventListener("loadedmetadata",()=>{tcp.ready=true;if(spin)spin.classList.add("hidden");
+    const saved=curScreen==="learn"&&curCourse?parseFloat(localStorage.getItem("tc_vpos_"+curCourse.id+"_"+curLesson)||"0"):0;
+    if(saved>10&&saved<v.duration-10){v.currentTime=saved;toast("▶️ Video wahi se jaari hai jahan chhoda tha");}
+    tcpPaintTime(v.currentTime||0);});
   v.addEventListener("waiting",()=>{if(spin)spin.classList.remove("hidden");});
   v.addEventListener("playing",()=>{if(spin)spin.classList.add("hidden");tcpSetPlayingUI(true);});
   v.addEventListener("pause",()=>{if(!v.ended)tcpSetPlayingUI(false);});
@@ -1602,7 +1683,9 @@ function initYtPlayer(l){
           tcp.ready=true;
           const spin=$("#tcpSpinner");if(spin)spin.classList.add("hidden");
           try{e.target.setPlaybackRate(tcpSpeed);}catch(err){}
-          tcpPaintTime(0);
+          const saved=curScreen==="learn"&&curCourse?parseFloat(localStorage.getItem("tc_vpos_"+curCourse.id+"_"+curLesson)||"0"):0;
+          if(saved>10){try{e.target.seekTo(saved,true);toast("▶️ Video wahi se jaari hai jahan chhoda tha");}catch(err){}}
+          tcpPaintTime(saved>10?saved:0);
           e.target.playVideo();
         },
         onStateChange:e=>{
@@ -1626,8 +1709,8 @@ function classPdfHtml(l){
   if(!l||!l.classPdfUrl)return "";
   return `<div class="class-pdf">
     <div class="sec-head" style="margin-top:18px"><h3>📄 Is Class ka PDF Notes</h3></div>
-    <div class="pdf-wrap class-pdf-view"><iframe src="${esc(l.classPdfUrl)}"></iframe></div>
-    <button class="btn btn-mint mt" onclick="downloadAndRecord('${esc((l.t||"Class PDF").replace(/'/g,""))}','${esc(l.classPdfUrl)}','${esc(curCourse?curCourse.title:"Course")}','pdf')">⬇️ PDF Download Karo</button>
+    ${pdfPreviewHtml(l.classPdfName||((l.t||"Class")+" — PDF Notes"),l.classPdfUrl,curCourse?curCourse.title:"Course")}
+    <button class="btn btn-ghost mt" onclick="downloadAndRecord('${esc((l.t||"Class PDF").replace(/'/g,""))}','${esc(l.classPdfUrl)}','${esc(curCourse?curCourse.title:"Course")}','pdf')">⬇️ PDF Download Karo</button>
   </div>`;
 }
 function renderLearn(){
@@ -1642,11 +1725,13 @@ function renderLearn(){
   const isVideo=l&&(l.video||l.playlist||l.kind==="upload-video");
   let player="";
   if(isVideo)player=playerShellHtml(l);
-  else if(l&&l.kind==="upload-pdf"&&l.fileUrl)player=`<div class="pdf-wrap"><iframe src="${esc(l.fileUrl)}"></iframe></div>
-    <button class="btn btn-mint mt mb" onclick="location.href='${esc(l.fileUrl)}'">⬇️ PDF Download Karo</button>`;
+  else if(l&&l.kind==="upload-pdf"&&l.fileUrl)player=pdfPreviewHtml(l.t,l.fileUrl,c.title)+
+    `<button class="btn btn-ghost mt mb" onclick="downloadAndRecord('${esc((l.t||"PDF").replace(/'/g,""))}','${esc(l.fileUrl)}','${esc(c.title)}','pdf')">⬇️ PDF Download Karo</button>`;
   else if(l&&l.kind==="upload-pdf")player=`<div id="upPdfBox"><div class="empty">⏳ PDF load ho raha hai...</div></div>`;
-  else if(l&&l.kind==="pdf-url")player=`<div class="pdf-wrap"><iframe src="${esc(l.pdfUrl)}"></iframe></div>
-    <button class="btn btn-ghost mt mb" onclick="location.href='${esc(l.pdfUrl)}'">⬇️ PDF Download / Kholo</button>`;
+  else if(l&&l.kind==="pdf-url")player=pdfPreviewHtml(l.t,l.pdfUrl,c.title)+
+    `<button class="btn btn-ghost mt mb" onclick="downloadAndRecord('${esc((l.t||"PDF").replace(/'/g,""))}','${esc(l.pdfUrl)}','${esc(c.title)}','pdf')">⬇️ PDF Download Karo</button>`;
+  else if(l&&l.kind==="text")player=`<div class="row-card"><b>📝 ${esc(l.t)}</b><p class="meta mt" style="white-space:pre-line;font-size:15px;color:var(--ink);line-height:1.6">${esc(l.notes||"Is lesson ke notes jald aayenge.")}</p></div>`;
+  else if(!l)player=`<div class="empty"><span class="big">📚</span>Is course me abhi koi lesson nahi hai.</div>`;
   else if(c.type==="info")player=`<div class="info-box">ℹ️ <b>Jankari course:</b> is source ka video app ke andar embed nahi hota. Neeche button se official portal app ke andar hi khulega — bahar browser me nahi jayega.</div>
     ${c.url?`<button class="btn btn-primary mb" onclick="location.href='${esc(c.url)}'">🌐 Official Portal Kholo (app ke andar)</button>`:""}`;
   const folderName=l?folderOfLesson(l):GENERAL_FOLDER;
@@ -1660,9 +1745,9 @@ function renderLearn(){
   <div class="progress"><span style="width:${progressPct(c.id)}%"></span></div>
   <div class="meta">${progressPct(c.id)}% course pura • ${done.length}/${c.lessons.length} lesson ho gaye</div>
   <div class="flex mt">
-    <button class="btn btn-ghost btn-sm" onclick="toggleBookmarkLesson()">${isBookmarked("lesson",c.id,curLesson)?"🔖 Saved hai":"🔖 Bookmark Karo"}</button>
+    <button class="btn btn-ghost btn-sm" onclick="toggleBookmarkLesson(this)">${isBookmarked("lesson",c.id,curLesson)?"🔖 Saved hai":"🔖 Bookmark Karo"}</button>
     ${l&&l.kind==="upload-video"&&l.fileUrl?`<button class="btn btn-ghost btn-sm" onclick="downloadAndRecord('${esc((l.t||"Video").replace(/'/g,""))}','${esc(l.fileUrl)}','${esc(c.title)}','video')">⬇️ Video Download</button>`:""}
-    <button class="btn btn-ghost btn-sm" onclick="showScreen('doubts')">❓ Doubt Poochho</button>
+    <button class="btn btn-ghost btn-sm" onclick="doubtContext={courseId:'${c.id}',lessonTitle:'${esc((l?l.t:"").replace(/'/g,""))}'};showScreen('doubts')">❓ Doubt Poochho</button>
   </div>
   ${classPdfHtml(l)}
   ${l&&l.notes?`<div class="row-card mt"><b>📝 Notes</b><p class="meta mt" style="white-space:pre-line;font-size:14px;color:var(--ink)">${esc(l.notes)}</p></div>`:""}
@@ -1681,7 +1766,7 @@ function renderLearn(){
   autoMarkDone(c);
 }
 function autoMarkDone(c){
-  if(!me||!me.mobile||!isEnrolled(c.id))return;
+  if(!me||!me.mobile||!isEnrolled(c.id)||!c.lessons[curLesson])return;
   const k=me.mobile+":"+c.id;
   DB.progress[k]=DB.progress[k]||[];
   if(DB.progress[k].includes(curLesson))return;
@@ -1704,8 +1789,8 @@ async function fillUpload(l){
       const box=$("#upPdfBox");if(!box)return;
       if(!rec){box.innerHTML=`<div class="empty">⚠️ PDF file is phone me nahi mili.</div>`;return;}
       const u=blobUrl(rec.blob);
-      box.innerHTML=`<div class="pdf-wrap"><iframe src="${u}"></iframe></div>
-      <a class="btn btn-mint mt mb" href="${u}" download="${esc(l.fileName||"notes.pdf")}">⬇️ PDF Download Karo</a>`;
+      box.innerHTML=pdfPreviewHtml(l.t,u,curCourse?curCourse.title:"Course")+
+      `<a class="btn btn-ghost mt mb" href="${u}" download="${esc(l.fileName||"notes.pdf")}">⬇️ PDF Download Karo</a>`;
     }
   }catch(e){toast("⚠️ File khul nahi payi");}
 }
@@ -1715,6 +1800,7 @@ let quizState=null;
 function startQuiz(cid){
   const c=courseById(cid);
   if(!c.quiz||!c.quiz.length)return toast("Is course me abhi test nahi hai");
+  if(!isEnrolled(cid)&&!c.free){curCourse=c;showScreen("detail");return toast("🔒 Pehle enroll karo, phir is course ka test khulega");}
   ensureLogin(()=>{curCourse=c;quizState={i:0,score:0,sel:-1,answered:false};showScreen("quiz");renderQuiz();});
 }
 function renderQuiz(){
@@ -1759,15 +1845,24 @@ function startMock(cid,idx){
   if(!isEnrolled(cid)&&!m.demo)return toast("🔒 Pehle enroll karo, phir mock test khulega");
   ensureLogin(()=>{
     curCourse=c;
-    mockState={cid,idx,i:0,answers:new Array(m.questions.length).fill(-1),
-      marked:new Array(m.questions.length).fill(false),
-      left:(m.timeMin||30)*60,submitted:false};
+    let saved=null;
+    try{saved=JSON.parse(localStorage.getItem("tc_mock_resume")||"null");}catch(e){}
+    if(saved&&saved.cid===cid&&saved.idx===idx&&saved.answers&&saved.answers.length===m.questions.length&&saved.left>0){
+      mockState={...saved,submitted:false};
+      toast("▶️ Adhoora mock test wahi se jaari hai jahan chhoda tha");
+    }else{
+      mockState={cid,idx,i:0,answers:new Array(m.questions.length).fill(-1),
+        marked:new Array(m.questions.length).fill(false),visited:[0],
+        left:(m.timeMin||30)*60,submitted:false};
+    }
+    saveMockResume();
     showScreen("mock");
     renderMock();
     stopMockTimer();
     mockTimer=setInterval(()=>{
       if(!mockState||mockState.submitted)return stopMockTimer();
       mockState.left--;
+      if(mockState.left%10===0)saveMockResume();
       const t=$("#mockTimer");
       if(t){t.textContent="⏱️ "+fmtTime(mockState.left);t.classList.toggle("low",mockState.left<=60);}
       if(mockState.left<=0){toast("⏰ Samay khatm! Test submit ho gaya");submitMock(true);}
@@ -1802,10 +1897,11 @@ function renderMock(){
   <div class="flex">
     <button class="btn btn-ghost" onclick="mockNav(-1)" ${mockState.i===0?"disabled style='opacity:.45'":""}>‹ Pichla</button>
     <button class="btn ${mockState.marked[mockState.i]?'btn-primary':'btn-ghost'}" onclick="mockMark()">${mockState.marked[mockState.i]?"🔖 Mark Kiya":"🔖 Mark Karo"}</button>
+    <button class="btn btn-ghost" onclick="mockClear()">🧹 Jawab Saaf</button>
     <button class="btn btn-ghost" onclick="mockNav(1)" ${mockState.i+1>=m.questions.length?"disabled style='opacity:.45'":""}>Agla ›</button>
   </div>
   <div class="sec-head"><h3>🗂️ Sawal Palette</h3></div>
-  <div class="palette">${m.questions.map((_,i)=>`<button class="pal-btn ${mockState.marked[i]?'mark':mockState.answers[i]!==-1?'ans':''} ${i===mockState.i?'cur':''}" onclick="mockState.i=${i};renderMock()">${i+1}</button>`).join("")}</div>
+  <div class="palette">${m.questions.map((_,i)=>`<button class="pal-btn ${mockState.marked[i]?'mark':mockState.answers[i]!==-1?'ans':(mockState.visited||[]).includes(i)?'visited':''} ${i===mockState.i?'cur':''}" onclick="mockState.i=${i};mockState.visited=mockState.visited||[];if(!mockState.visited.includes(${i}))mockState.visited.push(${i});saveMockResume();renderMock()">${i+1}</button>`).join("")}</div>
   <div class="pal-legend">
     <span><i style="background:var(--green)"></i>Jawab diya</span>
     <span><i style="background:#7c3aed"></i>Mark kiya</span>
@@ -1813,12 +1909,23 @@ function renderMock(){
   </div>
   <button class="btn btn-primary mt" onclick="submitMock(false)">✅ Test Submit Karo</button>`;
 }
-function mockPick(i){mockState.answers[mockState.i]=i;renderMock();}
-function mockMark(){mockState.marked[mockState.i]=!mockState.marked[mockState.i];renderMock();}
+function saveMockResume(){
+  try{
+    if(mockState&&!mockState.submitted)
+      localStorage.setItem("tc_mock_resume",JSON.stringify({cid:mockState.cid,idx:mockState.idx,
+        i:mockState.i,answers:mockState.answers,marked:mockState.marked,
+        visited:mockState.visited||[],left:mockState.left}));
+  }catch(e){}
+}
+function mockPick(i){mockState.answers[mockState.i]=i;saveMockResume();renderMock();}
+function mockClear(){mockState.answers[mockState.i]=-1;saveMockResume();renderMock();}
+function mockMark(){mockState.marked[mockState.i]=!mockState.marked[mockState.i];saveMockResume();renderMock();}
 function mockNav(d){
   const m=courseById(mockState.cid).lessons[mockState.idx];
   mockState.i=Math.max(0,Math.min(m.questions.length-1,mockState.i+d));
-  renderMock();
+  mockState.visited=mockState.visited||[];
+  if(!mockState.visited.includes(mockState.i))mockState.visited.push(mockState.i);
+  saveMockResume();renderMock();
 }
 function submitMock(auto){
   if(!mockState||mockState.submitted)return;
@@ -1826,6 +1933,7 @@ function submitMock(auto){
   const skipped=mockState.answers.filter(a=>a===-1).length;
   if(!auto&&skipped&&!confirm(`${skipped} sawal chhode hue hain. Phir bhi submit kar dein?`))return;
   mockState.submitted=true;stopMockTimer();
+  try{localStorage.removeItem("tc_mock_resume");}catch(e){}
   const r=mockScoreCalc(m.questions,mockState.answers,m.negative||0);
   DB.quizAttempts.push({courseId:c.id,mobile:me.mobile,mock:mockState.idx,
     score:r.score,total:r.total,correct:r.correct,wrong:r.wrong,skipped:r.skipped,
@@ -1859,6 +1967,12 @@ function submitMock(auto){
 // ---------- DAILY PRACTICE ----------
 let dailyState=null;
 function renderDaily(){
+  if(!me){
+    $("#screen-daily").innerHTML=`<div class="sec-head" style="margin-top:2px"><h3>🔥 Daily Practice</h3></div>
+    <div class="empty"><span class="big">🔥</span><b style="color:var(--ink)">Roz ke sawal, roz ke points!</b><br>Daily practice ke liye pehle login karo — tumhara score aur streak save rahega.</div>
+    <button class="btn btn-primary" onclick="ensureLogin(()=>renderDaily())">🔐 Login karke Practice Karo</button>`;
+    return;
+  }
   const key=dateKey(),qs=dailyQuestions(key);
   const done=me&&dailyAttempt(me.mobile,key);
   const streak=myStreak();
@@ -2007,14 +2121,20 @@ function renderProfile(){
   <button class="menu-item" onclick="showScreen('teachers')"><span class="mi">👨‍🏫</span>Hamare Teachers<span class="arr">›</span></button>
   <button class="menu-item" onclick="showScreen('jobs')"><span class="mi">💼</span>Job Alerts<span class="arr">›</span></button>
   <button class="menu-item" onclick="showScreen('announce')"><span class="mi">📢</span>Announcements<span class="arr">›</span></button>
+  ${me?`<button class="menu-item" onclick="showTestHistory()"><span class="mi">📊</span>Meri Test History aur Analysis<span class="arr">›</span></button>
+  <button class="menu-item" onclick="editProfile()"><span class="mi">✏️</span>Profile Edit Karo<span class="arr">›</span></button>
+  <button class="menu-item" onclick="downloadCertificate()"><span class="mi">🏆</span>Course Certificate<span class="arr">›</span></button>`:""}
+  <button class="menu-item" onclick="toggleDarkMode()"><span class="mi">🌙</span>Dark Mode<span class="arr">${localStorage.getItem("tc_dark")==="1"?"ON ›":"OFF ›"}</span></button>
   ${DB.settings.support?`<button class="menu-item" onclick="location.href='https://wa.me/91${esc(DB.settings.support.replace(/\D/g,'').slice(-10))}'"><span class="mi">💬</span>Madad (WhatsApp)<span class="arr">›</span></button>`:""}
   <button class="menu-item" onclick="adminGate()"><span class="mi">👨‍💼</span>Admin Panel<span class="arr">🔒 ›</span></button>
   ${me?`<button class="menu-item" onclick="authLogout()"><span class="mi">🚪</span>Logout<span class="arr">›</span></button>`:""}
-  <p class="meta" style="text-align:center;margin-top:18px">Taleem Classes v1.7</p>`;
+  <p class="meta" style="text-align:center;margin-top:18px">Taleem Classes v1.8</p>`;
 }
 let announceTab="announce";
 function renderAnnounce(){
-  const jobs=[...lmsArr("jobAlerts")].sort((a,b)=>(a.lastDate||"9999").localeCompare(b.lastDate||"9999"));
+  try{localStorage.setItem("tc_bell_seen",String(bellCount()));}catch(e){}
+  updateBell();
+  const jobs=sortedJobs();
   $("#screen-announce").innerHTML=`<div class="sec-head" style="margin-top:2px"><h3>🔔 Suchna</h3></div>
   <div class="tabs">
     <button class="${announceTab==='announce'?'on':''}" onclick="announceTab='announce';renderAnnounce()">📢 Announcements</button>
@@ -2384,7 +2504,9 @@ function courseForm(id,forceType){
   <label><input type="checkbox" id="cfFree" ${c.free?"checked":""} style="width:auto"> Ye ${isTest?"test series":"course"} FREE hai</label>
   <div class="flex"><div><label>⏳ Validity (card par dikhegi)</label>
   <input id="cfValidity" value="${esc(meta.validity||"")}" placeholder="Jaise: Exam tak valid"></div>
-  <div><label>👥 Students Count (shuruaati)</label>
+  <div><label>📅 Validity Kitne Din (0 = hamesha)</label>
+  <input id="cfValidityDays" type="number" min="0" value="${meta.validityDays||0}"></div></div>
+  <div class="flex"><div><label>👥 Students Count (shuruaati)</label>
   <input id="cfStudents" type="number" min="0" value="${meta.studentsBase||0}"></div></div>
   <label>👨‍🏫 Course Teacher (optional)</label>
   <select id="cfTeacher"><option value="">— Teacher nahi chuna —</option>
@@ -2463,10 +2585,10 @@ async function saveCourse(id){
     .concat($("#cfFeatCustom").value.split("\n").map(x=>x.trim()).filter(Boolean));
   const data={title,cat:$("#cfCat").value,emoji:$("#cfEmoji").value||"📚",
     color:courseDraft.color,thumb:courseDraft.thumb||"",
-    price:+$("#cfPrice").value||0,discount:Math.min(100,+$("#cfDisc").value||0),
+    price:Math.max(0,+$("#cfPrice").value||0),discount:Math.max(0,Math.min(100,+$("#cfDisc").value||0)),
     free:$("#cfFree").checked,desc:$("#cfDesc").value.trim(),src:"Taleem Classes",
     type:courseDraft.type||"video",rating:(id&&courseById(id).rating)||4.8,
-    meta:{...((id&&courseById(id).meta)||{}),validity:$("#cfValidity").value.trim(),features,
+    meta:{...((id&&courseById(id).meta)||{}),validity:$("#cfValidity").value.trim(),validityDays:Math.max(0,parseInt($("#cfValidityDays").value,10)||0),features,
       teacherId:$("#cfTeacher").value||"",
       studentsBase:Math.max(0,+$("#cfStudents").value||0)}};
   let saved;
@@ -3388,8 +3510,25 @@ function renderLive(){
 let curLive=null;
 function openLive(id){
   const lc=lmsArr("liveClasses").find(x=>x.id===id);if(!lc)return;
-  if(liveStatus(lc)==="upcoming")return toast("⏰ Class "+fmtDT(lc.startAt)+" par shuru hogi — samay par aa jana!");
+  const c=lc.courseId?courseById(lc.courseId):null;
+  if(c&&!c.free&&!isEnrolled(c.id)){openCourse(c.id);return toast("🔒 Ye live class is course ke students ke liye hai — pehle enroll karo");}
+  if(liveStatus(lc)==="upcoming"){
+    const key="tc_live_remind_"+lc.id;
+    const on=localStorage.getItem(key)==="1";
+    openModal(`<h3>⏰ ${esc(lc.title)}</h3>
+    <p class="meta">Class <b>${fmtDT(lc.startAt)}</b> par shuru hogi.</p>
+    <button class="btn ${on?"btn-ghost":"btn-primary"} mt" onclick="toggleLiveReminder('${lc.id}')">${on?"🔕 Reminder Band Karo":"🔔 Reminder Lagao"}</button>
+    <button class="btn btn-ghost mt" onclick="closeModal()">Band Karo</button>`);
+    return;
+  }
+  teardownPlayer();
   curLive=lc;showScreen("livewatch");
+}
+function toggleLiveReminder(id){
+  const key="tc_live_remind_"+id;
+  if(localStorage.getItem(key)==="1"){localStorage.removeItem(key);toast("🔕 Reminder band ho gaya");}
+  else{localStorage.setItem(key,"1");toast("🔔 Reminder lag gaya — class ke samay app kholna");}
+  closeModal();
 }
 function renderLiveWatch(){
   const lc=curLive;if(!lc)return showScreen("live",false);
@@ -3421,7 +3560,7 @@ function doubtCard(d,admin){
       <b>${admin?esc(d.name||"Student"):"Mera Doubt"}</b>
       ${d.answer?'<span class="pill ok">✅ Jawab mil gaya</span>':'<span class="pill wait">⏳ Jawab baki hai</span>'}
     </div>
-    <div class="meta">${admin?`📱 ${esc(d.mobile||"")} • `:""}${c?`📚 ${esc(c.title)} • `:""}${fmtDT(d.at)}</div>
+    <div class="meta">${admin?`📱 ${esc(d.mobile||"")} • `:""}${c?`📚 ${esc(c.title)} • `:""}${d.lessonTitle?`🎬 ${esc(d.lessonTitle)} • `:""}${fmtDT(d.at)}</div>
     <p class="meta mt" style="white-space:pre-line;font-size:14px;color:var(--ink)">${esc(d.q)}</p>
     ${d.photo?`<img src="${esc(d.photo)}" class="doubt-photo" alt="">`:""}
     ${d.answer?`<div class="answer-box"><b>👨‍🏫 Teacher ka Jawab</b><p style="white-space:pre-line">${esc(d.answer)}</p>
@@ -3439,6 +3578,7 @@ function renderDoubts(){
     :`<div class="empty"><span class="big">❓</span>Abhi koi doubt nahi poochha hai.<br>Padhai me kahin atko to yahan sawal bhejo — teacher jawab dega.</div>`}`;
 }
 let doubtPhotoDraft="";
+let doubtContext=null;
 function doubtForm(){
   if(!me)return ensureLogin(()=>doubtForm());
   doubtPhotoDraft="";
@@ -3448,7 +3588,7 @@ function doubtForm(){
   <select id="dbCourse"><option value="">— Koi course nahi / aam sawal —</option>
   ${courses.map(c=>`<option value="${c.id}" ${curCourse&&curCourse.id===c.id?"selected":""}>${esc(c.title)}</option>`).join("")}</select>
   <label>Apna Sawal Likho</label>
-  <textarea id="dbQ" rows="4" placeholder="Jaise: Sir, is chapter ka ye sawal samajh nahi aaya..."></textarea>
+  <textarea id="dbQ" rows="4" placeholder="Jaise: Sir, is chapter ka ye sawal samajh nahi aaya...">${doubtContext&&doubtContext.lessonTitle?esc("Lesson: "+doubtContext.lessonTitle+"\nMera sawal: "):""}</textarea>
   <label>Photo Bhejni Hai? (sawal ki photo — optional)</label>
   <input type="file" id="dbFile" accept="image/*">
   <div id="dbPhotoPrev"></div>
@@ -3475,6 +3615,7 @@ async function submitDoubt(){
     }catch(e){console.warn("Doubt photo upload:",e.message);}
   }
   const d={id:uid(),mobile:me.mobile,name:me.name,courseId:$("#dbCourse").value||"",
+    lessonTitle:(doubtContext&&doubtContext.lessonTitle)||"",
     q,photo:photo||"",at:Date.now(),answer:"",answeredAt:0};
   DB.settings.doubts=[d,...lmsArr("doubts")];
   pushLms("doubts");closeModal();
@@ -3550,12 +3691,19 @@ function affairSubmit(){
   const a=lmsArr("currentAffairs").find(x=>x.id===affairQuizState.id);if(!a)return;
   if(Object.keys(affairQuizState.answers).length<a.quiz.length)return toast("Pehle saare sawalon ke jawab chuno");
   affairQuizState.done=true;
+  if(me&&me.mobile){
+    const score=a.quiz.filter((q,qi)=>affairQuizState.answers[qi]===q.answer).length;
+    const cid="affairs:"+a.id;
+    DB.quizAttempts=DB.quizAttempts.filter(x=>!(x.mobile===me.mobile&&x.courseId===cid));
+    DB.quizAttempts.push({courseId:cid,mobile:me.mobile,score,total:a.quiz.length,at:Date.now()});
+    saveDB();pushProgress(me.mobile,cid);
+  }
   $("#affairQuiz").innerHTML=affairQuizHtml(a);
 }
 
 // ---------- E-BOOKS / STUDY MATERIAL LIBRARY ----------
 const LIB_CATS=["E-Book","Notes","Previous Year Papers","Study Material"];
-let libCat="Sab";
+let libCat="Sab",libSearch="";
 function libCats(){
   const extra=[...new Set(lmsArr("ebooks").map(b=>b.cat).filter(c=>c&&!LIB_CATS.includes(c)))];
   return ["Sab",...LIB_CATS,...extra];
@@ -3568,11 +3716,16 @@ function ebookCard(b){
     <span class="arr">›</span></button>`;
 }
 function renderLibrary(){
-  const list=lmsArr("ebooks").filter(b=>libCat==="Sab"||b.cat===libCat);
+  const list=lmsArr("ebooks").filter(b=>(libCat==="Sab"||b.cat===libCat)&&
+    (!libSearch||(b.title+" "+(b.cat||"")+" "+(b.desc||"")).toLowerCase().includes(libSearch.toLowerCase())));
   $("#screen-library").innerHTML=`<div class="sec-head" style="margin-top:2px"><h3>📖 E-Books / Study Material</h3></div>
+  <div class="searchbar" style="margin:0 0 6px"><input id="libSearch" placeholder="🔍 Book / Notes / Paper search karo" value="${esc(libSearch)}"></div>
   <div class="tabs scroll">${libCats().map(c=>`<button class="${libCat===c?'on':''}" onclick="libCat=decodeURIComponent('${encodeURIComponent(c)}');renderLibrary()">${c==="Previous Year Papers"?"📄 PYQ Papers":esc(c)}</button>`).join("")}</div>
   ${list.length?list.map(ebookCard).join("")
-    :`<div class="empty"><span class="big">📖</span>Is section me abhi kuch nahi hai.<br>Admin Panel › Library se PDF/book dalo.</div>`}`;
+    :`<div class="empty"><span class="big">📖</span>${libSearch?"Is naam ki koi book nahi mili.":"Is section me abhi kuch nahi hai.<br>Admin Panel › Library se PDF/book dalo."}</div>`}`;
+  const ls=$("#libSearch");
+  if(ls)ls.addEventListener("input",e=>{libSearch=e.target.value;const v=e.target.value;renderLibrary();
+    const i=$("#libSearch");i.focus();i.setSelectionRange(v.length,v.length);});
 }
 function openEbook(id){
   const b=lmsArr("ebooks").find(x=>x.id===id);if(!b)return;
@@ -3580,10 +3733,10 @@ function openEbook(id){
   openModal(`<h3>📖 ${esc(b.title)}</h3>
   <p class="meta">📂 ${esc(b.cat||"Study Material")}</p>
   ${b.desc?`<p class="meta mt" style="white-space:pre-line;font-size:14px;color:var(--ink)">${esc(b.desc)}</p>`:""}
-  ${b.url?`<div class="pdf-wrap mt"><iframe src="${esc(b.url)}"></iframe></div>
+  ${b.url?`${pdfPreviewHtml(b.title,b.url,"📖 Library")}
   <div class="flex mt">
-    <button class="btn btn-mint" onclick="downloadAndRecord('${esc(b.title.replace(/'/g,""))}','${esc(b.url)}','📖 Library','pdf')">⬇️ Download Karo</button>
-    <button class="btn btn-ghost" onclick="toggleBookmarkEbook('${b.id}')">${bm?"🔖 Saved hai":"🔖 Bookmark"}</button>
+    <button class="btn btn-ghost" onclick="downloadAndRecord('${esc(b.title.replace(/'/g,""))}','${esc(b.url)}','📖 Library','pdf')">⬇️ Download Karo</button>
+    <button class="btn btn-ghost" onclick="toggleBookmarkEbook('${b.id}',this)">${bm?"🔖 Saved hai":"🔖 Bookmark"}</button>
   </div>`:`<div class="empty">⚠️ Is book ki file/link nahi hai.</div>`}
   <button class="btn btn-ghost mt" onclick="closeModal()">Band Karo</button>`);
 }
@@ -3610,7 +3763,7 @@ function renderDownloads(){
     <div class="sec-head"><h3>📁 ${esc(f)} (${items.length})</h3></div>
     ${items.map(d=>`<div class="mini-row">
       <span class="grow"><b>${d.kind==="video"?"🎬":"📄"} ${esc(d.title)}</b><small>${fmtDT(d.at)}</small></span>
-      <button class="btn btn-ghost btn-sm" onclick="location.href='${esc(d.url)}'">Kholo</button>
+      <button class="btn btn-ghost btn-sm" onclick="${d.kind==="pdf"?`openPdfViewer('${esc(d.title.replace(/'/g,""))}','${esc(d.url)}','${esc(d.folder.replace(/'/g,""))}')`:`location.href='${esc(d.url)}'`}">${d.kind==="pdf"?"📖 Padho":"Kholo"}</button>
       <button class="btn btn-danger btn-sm" onclick="delDownload('${d.id}')">🗑️</button></div>`).join("")}`).join("")
   :`<div class="empty"><span class="big">⬇️</span>Abhi kuch download nahi kiya hai.<br>Course ke PDF ya E-Book download karoge to yahan folder ke hisaab se dikhega.</div>`);
 }
@@ -3622,7 +3775,7 @@ function delDownload(id){
 function isBookmarked(type,refId,lessonIdx){
   return (DB.bookmarks||[]).some(b=>b.type===type&&b.refId===refId&&(lessonIdx===undefined||b.lessonIdx===lessonIdx));
 }
-function toggleBookmarkLesson(){
+function toggleBookmarkLesson(btn){
   const c=curCourse;if(!c)return;
   const l=c.lessons[curLesson];if(!l)return;
   DB.bookmarks=Array.isArray(DB.bookmarks)?DB.bookmarks:[];
@@ -3630,20 +3783,25 @@ function toggleBookmarkLesson(){
   if(i>=0){DB.bookmarks.splice(i,1);toast("🔖 Bookmark hat gaya");}
   else{DB.bookmarks.unshift({id:uid(),type:"lesson",refId:c.id,lessonIdx:curLesson,
     title:l.t,courseTitle:c.title,at:Date.now()});toast("🔖 Bookmark save ho gaya");}
-  saveDB();renderLearn();
+  saveDB();
+  if(btn)btn.textContent=isBookmarked("lesson",c.id,curLesson)?"🔖 Saved hai":"🔖 Bookmark Karo";
 }
-function toggleBookmarkEbook(id){
+function toggleBookmarkEbook(id,btn){
   const b=lmsArr("ebooks").find(x=>x.id===id);if(!b)return;
   DB.bookmarks=Array.isArray(DB.bookmarks)?DB.bookmarks:[];
   const i=DB.bookmarks.findIndex(x=>x.type==="ebook"&&x.refId===id);
   if(i>=0){DB.bookmarks.splice(i,1);toast("🔖 Bookmark hat gaya");}
   else{DB.bookmarks.unshift({id:uid(),type:"ebook",refId:id,title:b.title,courseTitle:b.cat||"Library",at:Date.now()});
     toast("🔖 Bookmark save ho gaya");}
-  saveDB();openEbook(id);
+  saveDB();
+  if(btn)btn.textContent=isBookmarked("ebook",id)?"🔖 Saved hai":"🔖 Bookmark";
 }
 function renderBookmarks(){
+  const wish=(typeof wishlist==="function"?wishlist():[]).map(courseById).filter(Boolean);
   const list=DB.bookmarks||[];
   $("#screen-bookmarks").innerHTML=`<div class="sec-head" style="margin-top:2px"><h3>🔖 Mere Bookmarks</h3></div>`+
+  (wish.length?`<div class="sec-head"><h3>❤️ Wishlist Courses</h3></div><div class="grid">${wish.map(courseCard).join("")}</div>
+   <div class="sec-head"><h3>🔖 Saved Lessons aur Books</h3></div>`:"")+
   (list.length?list.map(b=>`<div class="mini-row">
     <span class="grow"><b>${b.type==="ebook"?"📖":"🎬"} ${esc(b.title)}</b><small>${esc(b.courseTitle||"")} • ${fmtDT(b.at)}</small></span>
     <button class="btn btn-ghost btn-sm" onclick="openBookmark('${b.id}')">Kholo</button>
@@ -3701,7 +3859,7 @@ function jobCard(j){
     <span class="arr">›</span></button>`;
 }
 function renderJobs(){
-  const list=[...lmsArr("jobAlerts")].sort((a,b)=>(a.lastDate||"9999").localeCompare(b.lastDate||"9999"));
+  const list=sortedJobs();
   $("#screen-jobs").innerHTML=`<div class="sec-head" style="margin-top:2px"><h3>💼 Job Alerts — Naukri / Exam Suchna</h3></div>`+
   (list.length?list.map(jobCard).join("")
   :`<div class="empty"><span class="big">💼</span>Abhi koi job alert nahi hai.<br>Admin Panel › Aur › Job Alerts se suchna dalo.</div>`);
@@ -3777,6 +3935,7 @@ async function saveLive(id){
   const title=$("#lvTitle").value.trim();if(title.length<3)return toast("Class ka naam likho");
   const when=$("#lvWhen").value;if(!when)return toast("Date aur samay chuno");
   const link=$("#lvLink").value.trim();
+  if(link&&!validHttpUrl(link))return toast("Sahi video link dalo (https:// se shuru ho)");
   const yt=link?parseYt(link):null;
   const btn=$("#lvSave");btn.disabled=true;
   const thumb=await uploadPhotoDraft(liveDraft,"live",btn);
@@ -3833,6 +3992,7 @@ async function saveEbook(id){
     }catch(e){btn.disabled=false;btn.textContent="💾 Save Karo";return toast("⚠️ "+e.message);}
   }else if(!url&&old)url=old.url||"";
   if(!url){btn.disabled=false;btn.textContent="💾 Save Karo";return toast("PDF file chuno ya PDF ka link dalo");}
+  if(!validHttpUrl(url)){btn.disabled=false;btn.textContent="💾 Save Karo";return toast("Sahi PDF link dalo (https:// se shuru ho)");}
   const thumb=await uploadPhotoDraft(ebookDraft,"ebooks",btn);
   const data={title,cat:$("#ebCat").value,url,fileName:ebookDraft.fileName||(old?old.fileName||"":""),
     thumb,desc:$("#ebDesc").value.trim()};
@@ -3951,7 +4111,9 @@ function jobForm(id){
 }
 function saveJob(id){
   const title=$("#jbTitle").value.trim();if(title.length<3)return toast("Title likho");
-  const data={title,lastDate:$("#jbDate").value||"",body:$("#jbBody").value.trim(),link:$("#jbLink").value.trim()};
+  const link=$("#jbLink").value.trim();
+  if(link&&!validHttpUrl(link))return toast("Sahi link dalo (https:// se shuru ho) ya khaali chhodo");
+  const data={title,lastDate:$("#jbDate").value||"",body:$("#jbBody").value.trim(),link};
   let list=lmsArr("jobAlerts");
   if(id){const j=list.find(x=>x.id===id);if(j)Object.assign(j,data);}
   else list=[{id:uid(),at:Date.now(),...data},...list];
