@@ -576,3 +576,55 @@ input[type="file"]{border-color:#d9b45c;background:#fffaf0}
 .doubt-photo{width:100%;border-radius:14px;margin-top:10px;max-height:300px;object-fit:contain;background:#faf6ec}
 .answer-box{background:#e5f6ec;border:1px solid #bfe6cd;border-radius:14px;padding:12px;margin-top:12px}
 .answer-box p{margin:6px 0 4px;font-size:14px;color:var(--ink)}
+
+/* ---------- In-App PDF Viewer ---------- */
+.pdf-preview-card{display:flex;align-items:center;gap:12px;background:#fff;border:1.5px solid var(--line);border-radius:16px;padding:14px;box-shadow:0 4px 16px rgba(26,35,56,.08);margin:10px 0}
+.pdf-preview-card .grow{flex:1;min-width:0}
+.pdf-preview-card b{display:block;font-size:15px}
+.pdf-preview-card .meta{display:block;margin-top:2px}
+.pdf-preview-ico{width:48px;height:48px;flex:none;border-radius:14px;background:linear-gradient(135deg,#fdf3dd,#f7e3b5);display:flex;align-items:center;justify-content:center;font-size:26px}
+#pdfViewer{position:fixed;inset:0;z-index:80;background:#2b2f3a;display:flex;flex-direction:column}
+#pdfViewer.hidden{display:none!important}
+.pdfv-head{flex:none;display:flex;align-items:center;gap:10px;background:linear-gradient(90deg,var(--indigo),var(--indigo2));color:#fff;padding:10px 12px;padding-top:calc(10px + env(safe-area-inset-top))}
+.pdfv-title{flex:1;font-weight:800;font-size:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pdfv-icon{width:40px;height:40px;flex:none;border-radius:12px;background:rgba(255,255,255,.16);color:#fff;font-size:18px;display:flex;align-items:center;justify-content:center}
+.pdfv-tools{flex:none;display:flex;align-items:center;gap:6px;background:#fff;padding:8px 10px;border-bottom:1px solid var(--line);overflow-x:auto;scrollbar-width:none}
+.pdfv-tools::-webkit-scrollbar{display:none}
+.pdfv-btn{flex:none;padding:8px 12px;border-radius:99px;background:#fdf3dd;color:var(--indigo);font-weight:800;font-size:13px;border:1.5px solid var(--line)}
+.pdfv-btn:active{transform:scale(.96)}
+.pdfv-pagebox{flex:none;display:flex;align-items:center;gap:4px;font-weight:700;font-size:13px;color:var(--mut)}
+.pdfv-pagebox input{width:56px;padding:7px 6px;text-align:center;border-radius:10px;font-weight:800}
+.pdfv-sep{flex:1;min-width:6px}
+.pdfv-zoom{flex:none;font-weight:800;font-size:13px;min-width:44px;text-align:center}
+.pdfv-progress{flex:none;height:4px;background:rgba(255,255,255,.25)}
+.pdfv-progress span{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--mint),#ffc44d);transition:width .3s}
+.pdfv-body{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:12px 10px calc(24px + env(safe-area-inset-bottom));position:relative}
+.pdfv-page{margin:0 auto 16px;max-width:920px}
+.pdfv-page-num{color:#cfd6ea;font-size:12px;font-weight:700;text-align:center;margin-bottom:6px}
+.pdfv-canvas-box{display:flex;justify-content:center;min-height:180px}
+.pdfv-canvas{background:#fff;border-radius:6px;box-shadow:0 8px 28px rgba(0,0,0,.45);max-width:none}
+.pdfv-page-loading{color:#cfd6ea;background:rgba(255,255,255,.08);border-radius:12px;padding:34px 18px;text-align:center;width:100%;font-weight:600}
+.pdfv-loading{color:#fff;text-align:center;padding:70px 20px}
+.pdfv-loading p{font-size:17px;font-weight:800;margin-top:16px}
+.pdfv-loading small{opacity:.8}
+.pdfv-spinner{width:46px;height:46px;margin:0 auto;border-radius:99px;border:5px solid rgba(255,255,255,.25);border-top-color:var(--mint);animation:pdfvspin .8s linear infinite}
+@keyframes pdfvspin{to{transform:rotate(360deg)}}
+.pdfv-error{background:#fff;border-radius:18px;padding:26px 20px;text-align:center;max-width:480px;margin:50px auto}
+.pdfv-error h3{margin:10px 0 6px}
+.pdfv-error p{color:var(--mut);font-size:14px;line-height:1.55}
+.pdfv-error .btn{width:100%}
+.pdfv-gframe{width:100%;height:100%;min-height:70dvh;border:0;border-radius:12px;background:#fff}
+
+/* v1.8: mock palette visited + dark mode */
+.pal-btn.visited{background:#f3d98b;border-color:#e3c169;color:#7a5200}
+html.tc-dark{--bg:#10182e;--card:#1a2440;--ink:#f2ead2;--mut:#a9b2cf;--line:#33406b}
+html.tc-dark body{background:linear-gradient(180deg,#0d1528 0%,#10182e 230px,#10182e 100%)}
+html.tc-dark .row-card,html.tc-dark .menu-item,html.tc-dark .live-card,html.tc-dark .ebook-card,
+html.tc-dark .affair-card,html.tc-dark .cont-card,html.tc-dark .daily-card,html.tc-dark .dstat,
+html.tc-dark .mini-row,html.tc-dark .lesson,html.tc-dark .card,html.tc-dark .lb-row,
+html.tc-dark #modalCard,html.tc-dark input,html.tc-dark select,html.tc-dark textarea{
+  background:var(--card);color:var(--ink);border-color:var(--line)}
+html.tc-dark .q-opt{background:var(--card);color:var(--ink);border-color:var(--line)}
+html.tc-dark .pal-btn{background:var(--card);border-color:var(--line)}
+html.tc-dark .info-box{background:#24304f;color:var(--ink)}
+html.tc-dark .empty{color:var(--mut)}
